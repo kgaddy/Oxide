@@ -410,9 +410,8 @@ impl Canvas {
     /// Put pixels (as returned by [`Canvas::read_region`]) back into `region`.
     pub fn write_region(&mut self, region: Region, b: &Buffers) {
         // Adjust the wet count for just the pixels being replaced.
-        let before: usize = (region.y0..region.y1)
-            .map(|y| self.wet[y * self.width + region.x0..y * self.width + region.x1].iter().filter(|p| p[3] > 0.0).count())
-            .sum();
+        let before: usize =
+            (region.y0..region.y1).map(|y| self.wet[y * self.width + region.x0..y * self.width + region.x1].iter().filter(|p| p[3] > 0.0).count()).sum();
         let after = b.wet.iter().filter(|p| p[3] > 0.0).count();
         self.wet_count = self.wet_count - before + after;
         write_rows(&mut self.dry, self.width, region, &b.dry);
