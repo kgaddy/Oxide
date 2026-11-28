@@ -9,3 +9,6 @@ __pycache__/
 
 # Local Claude Code instructions (machine-specific paths)
 CLAUDE.local.md
+
+# Local release helper (not checked in)
+scripts/release.sh
