@@ -259,8 +259,14 @@ impl Stroke {
             return None;
         }
         // Everything the preview can touch: the held-back dabs and the cursor,
-        // plus the brush's reach (bristles splay out to 1.3× the radius).
-        let reach = brush.radius * 2.0 + 6.0;
+        // plus the brush's reach. It's saved and put back every frame, so it's
+        // kept tight: a tip never paints past its radius (pressure, taper,
+        // jitter and lift-off only shrink it) plus its scatter. Bristles splay
+        // out to 1.3× the radius and their hairs trail behind, so they get more.
+        let reach = match brush.bristles {
+            Some(_) => brush.radius * 2.0 + 6.0,
+            None => brush.radius * (1.0 + brush.scatter.clamp(0.0, 1.0)) + 2.0,
+        };
         let (mut x0, mut y0, mut x1, mut y1) = (cx, cy, cx, cy);
         for d in &self.tail {
             (x0, y0, x1, y1) = (x0.min(d.x), y0.min(d.y), x1.max(d.x), y1.max(d.y));

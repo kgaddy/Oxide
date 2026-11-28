@@ -235,11 +235,17 @@ impl Brush {
     /// How much paint a pixel gets at offset (dx, dy) from the dab center:
     /// 1.0 in the solid core, fading to 0.0 at the edge.
     pub fn coverage(&self, dx: f32, dy: f32) -> f32 {
+        self.coverage_turned(self.angle.to_radians().sin_cos(), dx, dy)
+    }
+
+    /// [`Brush::coverage`] with the tip angle's `(sin, cos)` worked out
+    /// already (once per dab, instead of once per pixel).
+    #[inline]
+    pub(crate) fn coverage_turned(&self, (sin, cos): (f32, f32), dx: f32, dy: f32) -> f32 {
         let r = self.radius.max(0.5);
 
         // Rotate the offset into the tip's own frame, then stretch the short
         // axis so the ellipse becomes a circle we can measure distance in.
-        let (sin, cos) = self.angle.to_radians().sin_cos();
         let u = dx * cos + dy * sin;
         let v = (-dx * sin + dy * cos) / self.roundness.clamp(0.05, 1.0);
         // A texture tip: the image, in the tip's own frame.

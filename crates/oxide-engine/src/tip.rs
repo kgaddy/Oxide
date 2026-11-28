@@ -33,19 +33,25 @@ impl Brush {
     /// Like [`Brush::coverage`] but with ragged edges and bristle streaks.
     /// `(px, py)` is the pixel position on the canvas (for grain).
     pub fn textured_coverage(&self, dx: f32, dy: f32, px: usize, py: usize, tex: &DabTexture) -> f32 {
+        self.textured_coverage_turned(self.angle.to_radians().sin_cos(), dx, dy, px, py, tex)
+    }
+
+    /// [`Brush::textured_coverage`] with the tip angle's `(sin, cos)` worked
+    /// out already (once per dab, instead of once per pixel).
+    #[inline]
+    pub(crate) fn textured_coverage_turned(&self, (sin, cos): (f32, f32), dx: f32, dy: f32, px: usize, py: usize, tex: &DabTexture) -> f32 {
         let r = self.radius.max(0.5);
         let roughness = self.roughness.clamp(0.0, 1.0);
         let streaks = self.streaks.clamp(0.0, 1.0);
 
         // --- Ragged outline: the edge radius wobbles around the tip ---
-        let (sin, cos) = self.angle.to_radians().sin_cos();
         let u = dx * cos + dy * sin;
         let v = (-dx * sin + dy * cos) / self.roundness.clamp(0.05, 1.0);
         let theta = v.atan2(u);
         let wobble = angular_noise(theta, tex.dab_seed); // 0..1
         let scale = 1.0 - roughness * 0.35 * wobble;
         // Measure the pixel against a slightly smaller or larger tip.
-        let mut coverage = self.coverage(dx / scale, dy / scale);
+        let mut coverage = self.coverage_turned((sin, cos), dx / scale, dy / scale);
         if coverage <= 0.0 {
             return 0.0;
         }

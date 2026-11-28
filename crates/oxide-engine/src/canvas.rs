@@ -410,7 +410,9 @@ impl Canvas {
     /// Put pixels (as returned by [`Canvas::read_region`]) back into `region`.
     pub fn write_region(&mut self, region: Region, b: &Buffers) {
         // Adjust the wet count for just the pixels being replaced.
-        let before = read_rows(&self.wet, self.width, region).iter().filter(|p| p[3] > 0.0).count();
+        let before: usize = (region.y0..region.y1)
+            .map(|y| self.wet[y * self.width + region.x0..y * self.width + region.x1].iter().filter(|p| p[3] > 0.0).count())
+            .sum();
         let after = b.wet.iter().filter(|p| p[3] > 0.0).count();
         self.wet_count = self.wet_count - before + after;
         write_rows(&mut self.dry, self.width, region, &b.dry);
@@ -481,151 +483,232 @@ impl Canvas {
     /// Like [`Canvas::dab`], but with a specific color, opacity, wetness, and
     /// tip texture (wet strokes change these from dab to dab).
     pub fn dab_with(&mut self, cx: f32, cy: f32, brush: &Brush, style: &DabStyle) {
-        let Some(Region { x0, y0, x1, y1 }) = self.dab_bounds(cx, cy, brush) else { return };
-        let src = premultiply(style.color);
-        // MultiColored brush: which band a pixel is in depends on where it is across the tip.
-        let (band_sin, band_cos) = brush.angle.to_radians().sin_cos();
-        let band_span = 0.5 / brush.radius.max(0.5);
+        let Some(region) = self.dab_bounds(cx, cy, brush) else { return };
+        let Region { x0, y0, x1, y1 } = region;
+        let width = self.width;
         // Only consult the paper if this brush feels it.
         let paper = self.surface.clone().filter(|_| brush.grain > 0.0 && style.mode == DabMode::Paint);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                // Offset from the dab center to this pixel's center.
-                let dx = x as f32 + 0.5 - cx;
-                let dy = y as f32 + 0.5 - cy;
-                let coverage = match style.texture {
-                    Some(tex) => brush.textured_coverage(dx, dy, x, y, tex),
-                    None => brush.coverage(dx, dy),
-                };
-                if coverage <= 0.0 {
+        let pixels = DabPixels {
+            cx,
+            cy,
+            x0,
+            x1,
+            width,
+            brush,
+            style,
+            src: premultiply(style.color),
+            // The tip's angle, and which band of a MultiColored brush a pixel is
+            // in (that depends on where it is across the tip).
+            turn: brush.angle.to_radians().sin_cos(),
+            band_span: 0.5 / brush.radius.max(0.5),
+            paper: paper.as_deref(),
+            clip: self.clip.as_deref().map(|c| c.as_slice()),
+            preserve_alpha: self.preserve_alpha,
+        };
+        // Each row of the dab is painted on its own (no pixel depends on
+        // another), so big dabs spread their rows over all the cores.
+        let rows = y0 * width..y1 * width;
+        let dry = self.dry[rows.clone()].chunks_mut(width);
+        let wet = self.wet[rows.clone()].chunks_mut(width);
+        let relief = self.relief[rows.clone()].chunks_mut(width);
+        let wet_relief = self.wet_relief[rows].chunks_mut(width);
+        let (wet_change, relief) = if region.width() * region.height() >= PARALLEL_DAB_PIXELS {
+            use rayon::prelude::*;
+            let rows = dry.zip(wet).zip(relief).zip(wet_relief).enumerate().collect::<Vec<_>>();
+            rows.into_par_iter()
+                .map(|(n, (((dry, wet), relief), wet_relief))| pixels.row(y0 + n, PixelRow { dry, wet, relief, wet_relief }))
+                .reduce(|| (0, false), |a, b| (a.0 + b.0, a.1 || b.1))
+        } else {
+            dry.zip(wet)
+                .zip(relief)
+                .zip(wet_relief)
+                .enumerate()
+                .map(|(n, (((dry, wet), relief), wet_relief))| pixels.row(y0 + n, PixelRow { dry, wet, relief, wet_relief }))
+                .fold((0, false), |a, b| (a.0 + b.0, a.1 || b.1))
+        };
+        self.wet_count = self.wet_count.checked_add_signed(wet_change).expect("wet count stays in range");
+        self.has_relief |= relief;
+        self.mark_changed(region);
+    }
+}
+
+/// Dabs covering at least this many pixels are painted on all cores (below
+/// it, handing out the rows costs more than it saves).
+const PARALLEL_DAB_PIXELS: usize = 64 * 64;
+
+/// One canvas row's pixels, in all of its buffers.
+struct PixelRow<'a> {
+    dry: &'a mut [[f32; 4]],
+    wet: &'a mut [[f32; 4]],
+    relief: &'a mut [f32],
+    wet_relief: &'a mut [f32],
+}
+
+/// Everything one dab needs to paint a pixel, worked out once per dab.
+struct DabPixels<'a> {
+    cx: f32,
+    cy: f32,
+    x0: usize,
+    x1: usize,
+    width: usize,
+    brush: &'a Brush,
+    style: &'a DabStyle<'a>,
+    src: [f32; 4],
+    turn: (f32, f32),
+    band_span: f32,
+    paper: Option<&'a Paper>,
+    clip: Option<&'a [f32]>,
+    preserve_alpha: bool,
+}
+
+impl DabPixels<'_> {
+    /// Paint the dab's part of canvas row `y`. Gives back how many more
+    /// pixels are wet than before, and whether any paint has thickness.
+    fn row(&self, y: usize, row: PixelRow) -> (isize, bool) {
+        let PixelRow { dry, wet, relief, wet_relief } = row;
+        let (brush, style) = (self.brush, self.style);
+        let (cx, cy) = (self.cx, self.cy);
+        let (band_sin, band_cos) = self.turn;
+        let (mut wet_change, mut any_relief) = (0isize, false);
+        for x in self.x0..self.x1 {
+            // Offset from the dab center to this pixel's center.
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let coverage = match style.texture {
+                Some(tex) => brush.textured_coverage_turned(self.turn, dx, dy, x, y, tex),
+                None => brush.coverage_turned(self.turn, dx, dy),
+            };
+            if coverage <= 0.0 {
+                continue;
+            }
+            // A selection limits where this dab can work.
+            let coverage = match self.clip {
+                Some(clip) => coverage * clip[y * self.width + x],
+                None => coverage,
+            };
+            if coverage <= 0.0 {
+                continue;
+            }
+            let mut strength = match style.flow {
+                Some(Flow { share, firm }) => {
+                    let total = style.opacity.clamp(0.0, 0.995);
+                    let built = 1.0 - (1.0 - total).powf(share * (coverage * 3.0).min(1.0));
+                    // A fully loaded brush at full opacity just covers, dab
+                    // by dab, as a solid brush does (built up in thin
+                    // layers, wet paint underneath would mix into every one).
+                    let solid = (coverage * style.opacity).clamp(0.0, 1.0);
+                    let k = ((firm - 0.85) / 0.15).clamp(0.0, 1.0);
+                    built + (solid.max(built) - built) * k * k
+                }
+                None => (coverage * style.opacity).clamp(0.0, 1.0),
+            };
+            // (`i` is the pixel within this row's buffers.)
+            let i = x;
+            if self.preserve_alpha {
+                // Lock transparency: no erasing, and paint only as much as
+                // there's already paint here.
+                if style.mode == DabMode::Erase {
                     continue;
                 }
-                // A selection limits where this dab can work.
-                let coverage = match &self.clip {
-                    Some(clip) => coverage * clip[y * self.width + x],
-                    None => coverage,
-                };
-                if coverage <= 0.0 {
+                strength *= over(wet[i], dry[i])[3];
+                if strength <= 0.0 {
                     continue;
-                }
-                let mut strength = match style.flow {
-                    Some(Flow { share, firm }) => {
-                        let total = style.opacity.clamp(0.0, 0.995);
-                        let built = 1.0 - (1.0 - total).powf(share * (coverage * 3.0).min(1.0));
-                        // A fully loaded brush at full opacity just covers, dab
-                        // by dab, as a solid brush does (built up in thin
-                        // layers, wet paint underneath would mix into every one).
-                        let solid = (coverage * style.opacity).clamp(0.0, 1.0);
-                        let k = ((firm - 0.85) / 0.15).clamp(0.0, 1.0);
-                        built + (solid.max(built) - built) * k * k
-                    }
-                    None => (coverage * style.opacity).clamp(0.0, 1.0),
-                };
-                if self.preserve_alpha {
-                    // Lock transparency: no erasing, and paint only as much as
-                    // there's already paint here.
-                    if style.mode == DabMode::Erase {
-                        continue;
-                    }
-                    strength *= self.combined(y * self.width + x)[3];
-                    if strength <= 0.0 {
-                        continue;
-                    }
-                }
-                if let Some(paper) = &paper {
-                    strength *= surface_acceptance(paper.height_at(x, y), brush.grain, style.reach);
-                }
-                let i = y * self.width + x;
-                let (color, pigment) = match style.bands {
-                    Some(bands) => {
-                        let t = 0.5 + (dx * band_cos + dy * band_sin) * band_span;
-                        let (c, n) = crate::multicolor::band_at(bands.colors, t);
-                        (c, bands.pigments.map(|p| &p[n]))
-                    }
-                    None => (style.color, style.pigment),
-                };
-                let paint = if style.bands.is_some() { scale(premultiply(color), strength) } else { scale(src, strength) };
-                let was_wet = self.wet[i][3] > 0.0;
-                match style.mode {
-                    DabMode::Paint => match style.wetness {
-                        // Wet paint goes into the wet buffer, on top, mixing
-                        // with the wet paint already there.
-                        Wetness::Wet => self.wet[i] = deposit_wet(paint, self.wet[i], color, pigment),
-                        // Dry paint on top of wet paint: whatever wet paint is
-                        // here dries underneath it, then the dry paint covers it.
-                        Wetness::Dry => {
-                            if self.wet[i][3] > 0.0 {
-                                self.dry[i] = over(self.wet[i], self.dry[i]);
-                                self.wet[i] = [0.0; 4];
-                                self.wet_relief[i] = 0.0; // its thickness dries too
-                            }
-                            self.dry[i] = over(paint, self.dry[i]);
-                        }
-                        // Smudging: moved paint stays wet where it's wet, dry where it's dry.
-                        Wetness::Keep => {
-                            if self.wet[i][3] > 0.01 {
-                                self.wet[i] = deposit_wet(paint, self.wet[i], color, pigment);
-                            } else {
-                                self.dry[i] = over(paint, self.dry[i]);
-                            }
-                        }
-                    },
-                    DabMode::Erase => {
-                        self.dry[i] = scale(self.dry[i], 1.0 - strength);
-                        self.wet[i] = scale(self.wet[i], 1.0 - strength);
-                        self.relief[i] *= 1.0 - strength;
-                        self.wet_relief[i] *= 1.0 - strength;
-                    }
-                }
-                // Impasto: dragged paint levels the surface, fresh paint piles up.
-                // Only the wet part moves; dried thickness is a base the new paint sits on.
-                if let (DabMode::Paint, Some(r)) = (style.mode, style.relief) {
-                    let mut dry_h = (self.relief[i] - self.wet_relief[i]).max(0.0);
-                    let mut h = self.wet_relief[i];
-                    let c = coverage.clamp(0.0, 1.0);
-                    if r.plow > 0.0 {
-                        // Plowing: scrape wet paint from under the brush's middle...
-                        h -= h * (r.plow * strength).min(1.0);
-                        // ...and shove it up along the brush's edges.
-                        h += r.push * r.plow * 4.0 * c * (1.0 - c);
-                    }
-                    if r.smear > 0.0 {
-                        h += (r.smear_to - h) * (r.smear * strength).min(1.0);
-                    }
-                    // A full body of paint with softer grooves where the bristles part
-                    // (the square root lifts the grooves without filling them).
-                    if r.scrape > 0.0 {
-                        // Scraping: wet paint comes off the canvas (dried paint stays).
-                        // (By where the blade touches, not by how much paint it lays down.)
-                        let k = (r.scrape * c).min(0.95);
-                        self.wet[i] = scale(self.wet[i], 1.0 - k);
-                        h *= 1.0 - k;
-                    }
-                    let target = if r.flat { r.build * (c / 0.35).min(1.0) } else { r.build * c.sqrt() };
-                    if target > h {
-                        h += (target - h) * strength;
-                    }
-                    if r.level {
-                        // Flat paint: whatever was here sinks flat where the brush covers.
-                        let k = strength.min(1.0);
-                        h *= 1.0 - k;
-                        dry_h *= 1.0 - k;
-                    }
-                    let h = h.clamp(0.0, (MAX_RELIEF - dry_h).max(0.0));
-                    self.wet_relief[i] = h;
-                    self.relief[i] = dry_h + h;
-                    self.has_relief |= self.relief[i] > 0.0;
-                }
-                match (was_wet, self.wet[i][3] > 0.0) {
-                    (false, true) => self.wet_count += 1,
-                    (true, false) => self.wet_count -= 1,
-                    _ => {}
                 }
             }
+            if let Some(paper) = self.paper {
+                strength *= surface_acceptance(paper.height_at(x, y), brush.grain, style.reach);
+            }
+            let (color, pigment) = match style.bands {
+                Some(bands) => {
+                    let t = 0.5 + (dx * band_cos + dy * band_sin) * self.band_span;
+                    let (c, n) = crate::multicolor::band_at(bands.colors, t);
+                    (c, bands.pigments.map(|p| &p[n]))
+                }
+                None => (style.color, style.pigment),
+            };
+            let paint = if style.bands.is_some() { scale(premultiply(color), strength) } else { scale(self.src, strength) };
+            let was_wet = wet[i][3] > 0.0;
+            match style.mode {
+                DabMode::Paint => match style.wetness {
+                    // Wet paint goes into the wet buffer, on top, mixing
+                    // with the wet paint already there.
+                    Wetness::Wet => wet[i] = deposit_wet(paint, wet[i], color, pigment),
+                    // Dry paint on top of wet paint: whatever wet paint is
+                    // here dries underneath it, then the dry paint covers it.
+                    Wetness::Dry => {
+                        if wet[i][3] > 0.0 {
+                            dry[i] = over(wet[i], dry[i]);
+                            wet[i] = [0.0; 4];
+                            wet_relief[i] = 0.0; // its thickness dries too
+                        }
+                        dry[i] = over(paint, dry[i]);
+                    }
+                    // Smudging: moved paint stays wet where it's wet, dry where it's dry.
+                    Wetness::Keep => {
+                        if wet[i][3] > 0.01 {
+                            wet[i] = deposit_wet(paint, wet[i], color, pigment);
+                        } else {
+                            dry[i] = over(paint, dry[i]);
+                        }
+                    }
+                },
+                DabMode::Erase => {
+                    dry[i] = scale(dry[i], 1.0 - strength);
+                    wet[i] = scale(wet[i], 1.0 - strength);
+                    relief[i] *= 1.0 - strength;
+                    wet_relief[i] *= 1.0 - strength;
+                }
+            }
+            // Impasto: dragged paint levels the surface, fresh paint piles up.
+            // Only the wet part moves; dried thickness is a base the new paint sits on.
+            if let (DabMode::Paint, Some(r)) = (style.mode, style.relief) {
+                let mut dry_h = (relief[i] - wet_relief[i]).max(0.0);
+                let mut h = wet_relief[i];
+                let c = coverage.clamp(0.0, 1.0);
+                if r.plow > 0.0 {
+                    // Plowing: scrape wet paint from under the brush's middle...
+                    h -= h * (r.plow * strength).min(1.0);
+                    // ...and shove it up along the brush's edges.
+                    h += r.push * r.plow * 4.0 * c * (1.0 - c);
+                }
+                if r.smear > 0.0 {
+                    h += (r.smear_to - h) * (r.smear * strength).min(1.0);
+                }
+                // A full body of paint with softer grooves where the bristles part
+                // (the square root lifts the grooves without filling them).
+                if r.scrape > 0.0 {
+                    // Scraping: wet paint comes off the canvas (dried paint stays).
+                    // (By where the blade touches, not by how much paint it lays down.)
+                    let k = (r.scrape * c).min(0.95);
+                    wet[i] = scale(wet[i], 1.0 - k);
+                    h *= 1.0 - k;
+                }
+                let target = if r.flat { r.build * (c / 0.35).min(1.0) } else { r.build * c.sqrt() };
+                if target > h {
+                    h += (target - h) * strength;
+                }
+                if r.level {
+                    // Flat paint: whatever was here sinks flat where the brush covers.
+                    let k = strength.min(1.0);
+                    h *= 1.0 - k;
+                    dry_h *= 1.0 - k;
+                }
+                let h = h.clamp(0.0, (MAX_RELIEF - dry_h).max(0.0));
+                wet_relief[i] = h;
+                relief[i] = dry_h + h;
+                any_relief |= relief[i] > 0.0;
+            }
+            match (was_wet, wet[i][3] > 0.0) {
+                (false, true) => wet_change += 1,
+                (true, false) => wet_change -= 1,
+                _ => {}
+            }
         }
-        self.mark_changed(Region::new(x0, y0, x1, y1));
+        (wet_change, any_relief)
     }
+}
 
+impl Canvas {
     /// The average paint under a dab, weighted by the brush shape
     /// (premultiplied RGBA). This is what a wet brush "picks up".
     ///
