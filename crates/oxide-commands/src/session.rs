@@ -7,8 +7,8 @@ use std::io::{BufReader, BufWriter, Cursor};
 use std::path::PathBuf;
 
 use oxide_engine::{
-    Bristles, Brush, Color, DabMode, Document, Mixing, PaintMode, PaperKind, PaperSettings, Rotation, SelectMode, SelectShape, Stroke, StrokePoint, TaperEnds,
-    Tip, Transform,
+    Bristles, Brush, Color, DabMode, Document, FillOptions, MAX_FILL_GROW, Mixing, PaintMode, PaperKind, PaperSettings, Rotation, SelectMode, SelectShape,
+    Stroke, StrokePoint, TaperEnds, Tip, Transform,
 };
 use serde_json::{Value, json};
 
@@ -129,6 +129,23 @@ impl Session {
             Command::SetBrush(a) => self.set_brush(a),
             Command::Stroke(a) => self.stroke(a),
             Command::Hatch(a) => self.hatch(a),
+            Command::Fill(a) => {
+                let defaults = FillOptions::default();
+                let options = FillOptions {
+                    tolerance: a.tolerance.unwrap_or(defaults.tolerance).clamp(0.0, 1.0),
+                    grow: a.grow.unwrap_or(defaults.grow).min(MAX_FILL_GROW),
+                    wet: a.wet.unwrap_or(defaults.wet),
+                    opacity: a.opacity.unwrap_or(defaults.opacity).clamp(0.0, 1.0),
+                };
+                if !self.document.can_paint_active() {
+                    return Err("The current layer is hidden, locked or the tracing layer; pick another layer to fill on.".into());
+                }
+                if !self.document.fill_at(a.x, a.y, self.color, options) {
+                    return Err("Nothing to fill there: the point is outside the painting or the selection.".into());
+                }
+                self.document.seal_history();
+                Ok(Output::Text(format!("Filled at ({:.0}, {:.0}) with {}", a.x, a.y, to_hex(self.color))))
+            }
             Command::PickColor(a) => {
                 let c = match a.from.as_deref().unwrap_or("painting") {
                     "painting" => self.document.composite_pixel(a.x.max(0.0) as usize, a.y.max(0.0) as usize).ok_or("Point is outside the painting.")?,
@@ -1084,6 +1101,7 @@ pub const DESCRIBE: &str = "Oxide is a natural-media painting app (oils & acryli
 - Pressure (0–1) per point changes size/opacity/mixing like a pen. Use 3-value points [x, y, pressure] for tapered or expressive strokes; `smooth: true` draws a curve through sparse points.
 - The surface is textured paper/canvas (set_paper); grainy brushes catch its tooth.
 - Layers: add_layer, select_layer, set_layer (name, opacity, visible, locked, lock_transparency, tracing), move_layer, delete_layer, duplicate_layer, merge_down, merge_visible, clear_layer. dry locks wet paint so later strokes glide over it. Merging dries the merged paint.
+- Fill (paint bucket): fill x, y fills the connected area around the point with the current color, bounded by everything you see (lines on any visible layer stop it); the paint goes on the current layer, so ink lines on one layer and fills on a layer below work. tolerance 0–1 (default 0.2) lets similar colors in; grow 0–10 px (default 1) tucks the fill under soft line edges; wet: true lays wet paint you can blend into with oils; inside the selection only, if there is one.
 - Selections: select (rect / ellipse box, or lasso points; mode replace / add / subtract / intersect) limits painting, fill and clear to that area; selection action all / none / invert / feather / fill / clear. info shows the selection's bounds.
 - copy / cut (the selected part of the current layer, or all of it) and paste (a new layer, same place). With a selection, transform_layer moves only the selected paint (and the selection with it).
 - Blend modes (set_layer blend: multiply for shadow glazes, screen / color_dodge for light, overlay / soft_light for contrast, color to tint, luminosity for values; normal = back to covering).
@@ -1133,6 +1151,27 @@ mod tests {
         let Output::Png { bytes, width, height } = run(&mut s, r##"{"command": "snapshot", "max_size": 150}"##) else { panic!() };
         assert_eq!((width, height), (150, 100));
         assert_eq!(&bytes[1..4], b"PNG");
+    }
+
+    #[test]
+    fn fill_command() {
+        let mut s = Session::new(Document::new(100, 60, Color::WHITE));
+        run(&mut s, r##"{"command": "set_tool", "tool": "ink"}"##);
+        run(&mut s, r##"{"command": "set_color", "hex": "#000000"}"##);
+        run(&mut s, r##"{"command": "set_brush", "size": 2}"##);
+        // A line from top to bottom splits the painting in two.
+        run(&mut s, r##"{"command": "stroke", "points": [[50, -5], [50, 65]]}"##);
+        run(&mut s, r##"{"command": "add_layer", "name": "Colors"}"##);
+        run(&mut s, r##"{"command": "set_color", "hex": "#FF0000"}"##);
+        let Output::Text(done) = run(&mut s, r##"{"command": "fill", "x": 20, "y": 30, "wet": true}"##) else { panic!() };
+        assert!(done.starts_with("Filled"), "{done}");
+        let Output::Text(left) = run(&mut s, r##"{"command": "pick_color", "x": 20, "y": 30}"##) else { panic!() };
+        let Output::Text(right) = run(&mut s, r##"{"command": "pick_color", "x": 80, "y": 30}"##) else { panic!() };
+        assert!(left.contains("#FF0000"), "left half filled: {left}");
+        assert!(right.contains("#FFFFFF"), "the line stops it: {right}");
+        let Output::Json(info) = run(&mut s, r##"{"command": "info"}"##) else { panic!() };
+        assert_eq!(info["layers"][1]["wet"], true, "wet fill");
+        assert!(s.execute(serde_json::from_str(r##"{"command": "fill", "x": 500, "y": 30}"##).unwrap()).is_err(), "outside the painting");
     }
 
     #[test]

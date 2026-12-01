@@ -122,6 +122,12 @@ impl OxideApp {
                 match self.tool {
                     Tool::Select => self.select_drag_to(p, ui),
                     Tool::Hatch => self.hatch_drag(p),
+                    Tool::Fill => {
+                        if !self.fill_down && !blocked {
+                            self.fill_click(p.x, p.y);
+                        }
+                        self.fill_down = true;
+                    }
                     Tool::Picker => {
                         // Mix Color (X held): mix once per click, not every frame of a drag.
                         let fresh_press = ui.input(|i| i.pointer.primary_pressed());
@@ -187,6 +193,7 @@ impl OxideApp {
                 }
             }
             None => {
+                self.fill_down = false;
                 if let Some(mut stroke) = self.stroke.take() {
                     // Swap the preview for the real ending: the lift-off taper.
                     let brush = self.stroke_brush();
@@ -250,7 +257,7 @@ impl OxideApp {
 
         // Brush outline under the cursor, so you can see the size before painting.
         if let Some(hover) = response.hover_pos() {
-            if !matches!(self.tool, Tool::Picker | Tool::Select | Tool::Hatch) && !space_down && !transforming {
+            if !matches!(self.tool, Tool::Picker | Tool::Select | Tool::Hatch | Tool::Fill) && !space_down && !transforming {
                 self.track_cursor_direction(hover);
                 self.draw_tip_outline(&painter, hover, &xf);
             }
@@ -260,7 +267,7 @@ impl OxideApp {
                 egui::CursorIcon::Move
             } else if blocked {
                 egui::CursorIcon::NotAllowed
-            } else if matches!(self.tool, Tool::Picker | Tool::Select | Tool::Hatch) {
+            } else if matches!(self.tool, Tool::Picker | Tool::Select | Tool::Hatch | Tool::Fill) {
                 egui::CursorIcon::Crosshair
             } else {
                 egui::CursorIcon::None

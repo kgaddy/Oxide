@@ -14,7 +14,7 @@ A natural-media painting app written in Rust. It's developed on macOS and also b
 - **Oils & Acrylics:** wet paint that the brush picks up and drags. Oiliness sets how it behaves: low covers like acrylic, high blends like oil. Paint modes are Paint, Mix, Blend+, Blend and Erase, and there's a Dirty brush option.
 - **Pigment color mixing:** spectral (Kubelka-Munk style) mixing, ported from [spectral.js](https://github.com/rvanwijnen/spectral.js), on the canvas and on a mixing palette.
 - **Impasto and surfaces:** thick paint keeps its height and is lit. Paper, canvas, linen and panel surfaces have adjustable depth and lighting.
-- **More tools:** Ink, Pencil, Marker, Airbrush, Eraser, Smudge, Palette Knife, Hatch (engraving-style line fills), Select and Picker.
+- **More tools:** Ink, Pencil, Marker, Airbrush, Eraser, Smudge, Palette Knife, Hatch (engraving-style line fills), Fill (paint bucket), Select and Picker.
 - **Layers:** groups, blend modes, locks, a tracing layer, and a Reference Image window to paint from.
 - **Color picker:** a hue wheel (with a painter's RYB option) or a classic saturation/brightness square with hue, saturation and brightness sliders. Choose in Settings.
 - **Importing brushes:** bring in downloaded Photoshop (`.abr`), Procreate (`.brush`, `.brushset`) and GIMP (`.gbr`, `.gih`) brushes with **File → Import Brushes…** (or drop the files on the window). Each tip arrives as a brush preset with the name, spacing, roundness, angle and jitter from its file, ready to edit in the Brush Creator. Only the tip shape comes across, not the other app's pressure curves or grain textures. Pictures (PNG, JPEG and so on) can be used as tips too.

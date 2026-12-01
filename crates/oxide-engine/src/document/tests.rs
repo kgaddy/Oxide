@@ -825,3 +825,81 @@ fn state_id_tracks_unsaved_changes() {
     doc.redo();
     assert_ne!(doc.state_id(), saved);
 }
+
+/// A 40x40 painting with a black square outline (x, y 10..30, 1 px thick) on layer 0.
+fn outlined_square() -> Document {
+    let mut doc = Document::new(40, 40, Color::WHITE);
+    let line = |i: usize| {
+        let (x, y) = (i % 40, i / 40);
+        let on_x = (x == 10 || x == 29) && (10..30).contains(&y);
+        let on_y = (y == 10 || y == 29) && (10..30).contains(&x);
+        on_x || on_y
+    };
+    doc.active_canvas().set_pixels((0..40 * 40).map(|i| if line(i) { [0.0, 0.0, 0.0, 1.0] } else { [0.0; 4] }).collect(), None);
+    doc
+}
+
+#[test]
+fn fill_stays_inside_lines_on_other_layers() {
+    let mut doc = outlined_square();
+    doc.add_layer();
+    let no_grow = FillOptions { grow: 0, ..FillOptions::default() };
+    assert!(doc.fill_at(20.0, 20.0, RED, no_grow));
+    let fill = |doc: &Document, x, y| doc.layers()[1].canvas.pixel(x, y).unwrap().a;
+    assert_eq!(fill(&doc, 20, 20), 1.0, "inside is filled");
+    assert_eq!(fill(&doc, 11, 11), 1.0, "right up to the line");
+    assert_eq!(fill(&doc, 10, 20), 0.0, "not on the line");
+    assert_eq!(fill(&doc, 5, 5), 0.0, "not outside");
+    assert_eq!(doc.composite_pixel(10, 20), Some(Color::BLACK), "the line's layer is untouched");
+    assert_eq!(doc.undo_description(), Some("Fill"));
+    doc.undo();
+    assert_eq!(fill(&doc, 20, 20), 0.0);
+
+    // Grow tucks the fill under the line.
+    assert!(doc.fill_at(20.0, 20.0, RED, FillOptions { grow: 1, ..FillOptions::default() }));
+    assert_eq!(fill(&doc, 10, 20), 1.0, "grown under the line");
+    assert_eq!(fill(&doc, 9, 20), 0.0, "but not past it");
+}
+
+#[test]
+fn fill_ignores_hidden_layers_and_respects_selection() {
+    let mut doc = outlined_square();
+    doc.add_layer();
+    // Lines on a hidden layer don't stop the fill.
+    doc.toggle_visible(0);
+    assert!(doc.fill_at(20.0, 20.0, RED, FillOptions::default()));
+    assert_eq!(doc.layers()[1].canvas.pixel(2, 2).unwrap().a, 1.0, "fills the whole painting");
+    doc.undo();
+    doc.toggle_visible(0);
+    // A selection limits the fill.
+    doc.select(&SelectShape::Rect { x0: 0.0, y0: 0.0, x1: 20.0, y1: 40.0 }, SelectMode::Replace);
+    assert!(doc.fill_at(5.0, 5.0, RED, FillOptions::default()));
+    assert_eq!(doc.layers()[1].canvas.pixel(5, 35).unwrap().a, 1.0);
+    assert_eq!(doc.layers()[1].canvas.pixel(35, 5).unwrap().a, 0.0, "outside the selection");
+    assert!(!doc.fill_at(35.0, 5.0, RED, FillOptions::default()), "a click outside the selection fills nothing");
+    assert!(!doc.fill_at(-1.0, 5.0, RED, FillOptions::default()), "nor outside the painting");
+}
+
+#[test]
+fn fill_tolerance_and_wet_paint() {
+    let mut doc = Document::new(20, 10, Color::WHITE);
+    // Left half light grey, right half a slightly darker grey.
+    doc.active_canvas().set_pixels((0..200).map(|i| if i % 20 < 10 { [0.9, 0.9, 0.9, 1.0] } else { [0.8, 0.8, 0.8, 1.0] }).collect(), None);
+    doc.add_layer();
+    let tight = FillOptions { tolerance: 0.05, grow: 0, ..FillOptions::default() };
+    assert!(doc.fill_at(2.0, 2.0, RED, tight));
+    assert_eq!(doc.layers()[1].canvas.pixel(15, 2).unwrap().a, 0.0, "a different grey stops a tight fill");
+    doc.undo();
+    let loose = FillOptions { tolerance: 0.2, grow: 0, wet: true, ..FillOptions::default() };
+    assert!(doc.fill_at(2.0, 2.0, RED, loose));
+    assert_eq!(doc.layers()[1].canvas.pixel(15, 2).unwrap().a, 1.0, "a loose fill crosses it");
+    assert!(doc.layers()[1].canvas.has_wet_paint(), "wet fill is wet");
+    assert_eq!(doc.layers()[1].canvas.wet_pixels()[2 * 20 + 2], [1.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn fill_needs_a_paintable_layer() {
+    let mut doc = outlined_square();
+    doc.set_locked(0, true);
+    assert!(!doc.fill_at(20.0, 20.0, RED, FillOptions::default()));
+}

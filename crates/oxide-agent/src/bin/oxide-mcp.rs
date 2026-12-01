@@ -132,6 +132,13 @@ impl OxideServer {
         run(&self.session, Command::Hatch(a))
     }
 
+    #[tool(
+        description = "Paint bucket: fill the connected area around (x, y) with the current color, bounded by everything you see (lines on any visible layer stop it). The paint goes on the current layer, inside the selection if any. tolerance 0-1, grow 0-10 px, wet: true for blendable wet paint."
+    )]
+    async fn fill(&self, Parameters(a): Parameters<FillArgs>) -> Result<CallToolResult, McpError> {
+        run(&self.session, Command::Fill(a))
+    }
+
     #[tool(description = "Pick the color at a point as the current color: from the painting (default) or the reference photo.")]
     async fn pick_color(&self, Parameters(a): Parameters<PickColorArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::PickColor(a))

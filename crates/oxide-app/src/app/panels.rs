@@ -260,7 +260,7 @@ impl OxideApp {
     fn properties_section(&mut self, ui: &mut egui::Ui) {
         let tool = self.tool;
         ui.horizontal(|ui| {
-            if tool.paints() {
+            if tool.paints() || tool == Tool::Fill {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::hover());
                 ui.painter().rect_filled(rect, 3.0, to_color32(self.color));
                 ui.painter().rect_stroke(rect, 3.0, LineStroke::new(1.0, crate::theme::outline(ui)), StrokeKind::Inside);
@@ -274,6 +274,11 @@ impl OxideApp {
         }
         if tool == Tool::Select {
             self.select_properties(ui);
+            return;
+        }
+        if tool == Tool::Fill {
+            ui.weak("Click an area to fill it with the current color. Lines on any visible layer stop the fill; the paint goes on this layer.");
+            fill_controls(ui, &mut self.tool_states[tool.index()]);
             return;
         }
         if tool == Tool::Hatch {
@@ -899,6 +904,22 @@ pub(super) fn size_slider(ui: &mut egui::Ui, state: &mut ToolState) {
     ui.add(egui::Slider::new(&mut state.shape.radius, 0.5..=200.0).logarithmic(true).text("Size"));
 }
 
+/// The Fill tool's settings: tolerance, grow, opacity and wet paint.
+pub(super) fn fill_controls(ui: &mut egui::Ui, state: &mut ToolState) {
+    let mut tolerance = state.tolerance * 100.0;
+    if ui
+        .add(egui::Slider::new(&mut tolerance, 0.0..=100.0).max_decimals(0).suffix("%").text("Tolerance"))
+        .on_hover_text("How different a color can be from the one you click and still be filled. 0 = exactly the same color only.")
+        .changed()
+    {
+        state.tolerance = tolerance / 100.0;
+    }
+    ui.add(egui::Slider::new(&mut state.grow, 0..=oxide_engine::MAX_FILL_GROW).suffix(" px").text("Grow"))
+        .on_hover_text("Spread the fill this many pixels further, so it tucks under the soft edges of the lines around it");
+    ui.add(egui::Slider::new(&mut state.opacity, 0.01..=1.0).text("Opacity"));
+    ui.checkbox(&mut state.wet_fill, "Wet paint").on_hover_text("Fill with wet paint you can blend into with Oils & Acrylics. Off = dry, flat color.");
+}
+
 /// Opacity, or Strength for Smudge (kept in `oiliness`).
 pub(super) fn opacity_slider(ui: &mut egui::Ui, tool: Tool, state: &mut ToolState) {
     if tool == Tool::Smudge {
@@ -1036,6 +1057,7 @@ pub(super) fn tool_icon(tool: Tool) -> &'static str {
         Tool::Smudge => icon::HAND_POINTING,
         Tool::Knife => icon::KNIFE,
         Tool::Hatch => icon::HASH,
+        Tool::Fill => icon::PAINT_BUCKET,
         Tool::Select => icon::SELECTION,
         Tool::Picker => icon::EYEDROPPER,
     }
@@ -1047,7 +1069,6 @@ fn future_tool_icon(name: &str) -> &'static str {
     match name {
         "Pastel" => icon::SCRIBBLE,
         "Blend" => icon::DROP_HALF,
-        "Fill" => icon::PAINT_BUCKET,
         _ => icon::QUESTION,
     }
 }

@@ -25,7 +25,7 @@ mod transform;
 pub use blend::{BlendMode, blend};
 pub use brush::{Bristles, Brush, PaintMode, Rotation, TaperEnds};
 pub use canvas::{Buffers, Canvas, Color, DabMode, DabStyle, Flow, MAX_RELIEF, ReliefDab, Wetness};
-pub use document::{Clip, DEFAULT_DPI, Document, Layer, LayerGroup, LayerMask};
+pub use document::{Clip, DEFAULT_DPI, Document, FillOptions, Layer, LayerGroup, LayerMask, MAX_FILL_GROW};
 pub use file::FileError;
 pub use paint::{Mixing, mix_paint};
 /// Exposed for benchmarks (examples/bench_mix.rs).

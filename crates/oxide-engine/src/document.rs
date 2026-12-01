@@ -19,6 +19,7 @@ use crate::{Brush, Canvas, Color, Region};
 
 mod clipboard;
 mod composite;
+mod fill;
 mod groups;
 mod layers;
 mod masks;
@@ -29,6 +30,7 @@ mod transforming;
 mod undo;
 
 pub use clipboard::Clip;
+pub use fill::{FillOptions, MAX_FILL_GROW};
 pub(crate) use groups::GroupState;
 pub use groups::LayerGroup;
 pub use masks::LayerMask;

@@ -265,6 +265,32 @@ impl Canvas {
         self.mark_changed(region);
     }
 
+    /// Like [`Canvas::apply_amount`] with a color, but the paint goes on
+    /// **wet**, over the wet paint already there, so it can be blended
+    /// afterwards. Dried paint underneath stays as it is. Flat (no thickness).
+    pub fn apply_amount_wet(&mut self, amount: &[f32], region: Region, color: Color) {
+        let paint = premultiply(color);
+        for y in region.y0..region.y1 {
+            for x in region.x0..region.x1 {
+                let i = y * self.width + x;
+                let mut k = amount[i];
+                if self.preserve_alpha {
+                    // Lock transparency: only as much as there's already paint here.
+                    k *= over(self.wet[i], self.dry[i])[3];
+                }
+                if k <= 0.0 {
+                    continue;
+                }
+                let was_wet = self.wet[i][3] > 0.0;
+                self.wet[i] = over(scale(paint, k), self.wet[i]);
+                if !was_wet && self.wet[i][3] > 0.0 {
+                    self.wet_count += 1;
+                }
+            }
+        }
+        self.mark_changed(region);
+    }
+
     pub fn preserve_alpha(&self) -> bool {
         self.preserve_alpha
     }

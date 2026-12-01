@@ -27,6 +27,7 @@ pub enum Command {
     Stroke(StrokeArgs),
     Hatch(HatchArgs),
     PickColor(PickColorArgs),
+    Fill(FillArgs),
     ImportImage(ImportImageArgs),
     ImportTip(PathArgs),
     AddLayer(AddLayerArgs),
@@ -272,6 +273,24 @@ pub struct PickColorArgs {
     pub y: f32,
     /// "painting" (default: what you see) or "reference" (the tracing layer's photo).
     pub from: Option<String>,
+}
+
+/// Fill the connected area around a point with the current color, like a
+/// paint bucket. The area's edges come from everything you see (all visible
+/// layers); the paint goes on the current layer, inside the selection if any.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FillArgs {
+    pub x: f32,
+    pub y: f32,
+    /// How different a color may be from the clicked one and still be filled,
+    /// 0–1 (0 = exactly the same color). Default 0.2.
+    pub tolerance: Option<f32>,
+    /// Grow the area by 0–10 pixels so it tucks under anti-aliased line edges. Default 1.
+    pub grow: Option<u32>,
+    /// true = wet paint you can blend into afterwards (with oils); false (default) = dry.
+    pub wet: Option<bool>,
+    /// 0–1, default 1.
+    pub opacity: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

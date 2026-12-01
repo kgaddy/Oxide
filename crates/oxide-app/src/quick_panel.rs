@@ -26,6 +26,7 @@ pub enum QuickItem {
     HatchKind,
     HatchOptions,
     SelectOptions,
+    FillOptions,
     PickerSample,
     // Color.
     Colors,
@@ -61,7 +62,7 @@ impl QuickGroup {
 }
 
 impl QuickItem {
-    pub const ALL: [QuickItem; 23] = [
+    pub const ALL: [QuickItem; 24] = [
         QuickItem::Brush,
         QuickItem::Size,
         QuickItem::Opacity,
@@ -75,6 +76,7 @@ impl QuickItem {
         QuickItem::HatchKind,
         QuickItem::HatchOptions,
         QuickItem::SelectOptions,
+        QuickItem::FillOptions,
         QuickItem::PickerSample,
         QuickItem::Colors,
         QuickItem::Wheel,
@@ -104,6 +106,7 @@ impl QuickItem {
             QuickItem::HatchKind => "Hatch kind",
             QuickItem::HatchOptions => "Hatch settings",
             QuickItem::SelectOptions => "Selection options",
+            QuickItem::FillOptions => "Fill settings",
             QuickItem::PickerSample => "Sample size",
             QuickItem::Colors => "Current colors",
             QuickItem::Wheel => "Color wheel",
@@ -137,6 +140,7 @@ impl QuickItem {
             Pressure => tool.paints() || tool == Tool::Smudge,
             HatchKind | HatchOptions => tool == Tool::Hatch,
             SelectOptions => tool == Tool::Select,
+            FillOptions => tool == Tool::Fill,
             PickerSample => tool == Tool::Picker,
             _ => true,
         }
@@ -152,6 +156,7 @@ impl QuickItem {
             Tool::Hatch => vec![HatchKind, Size, Taper, HatchOptions, Colors],
             Tool::Eraser => vec![Brush, Size, Opacity],
             Tool::Smudge => vec![Brush, Size, Opacity, Dry],
+            Tool::Fill => vec![FillOptions, Colors, Pigments, RecentColors],
             Tool::Select => vec![SelectOptions],
             Tool::Picker => vec![PickerSample, Colors, RecentColors],
         }

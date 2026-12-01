@@ -5,7 +5,8 @@ use oxide_engine::PaintMode;
 
 use super::OxideApp;
 use super::panels::{
-    brush_combo, flat_checkbox, icon_text, loading_slider, oiliness_slider, opacity_slider, size_slider, taper_controls, thickness_slider, tool_icon,
+    brush_combo, fill_controls, flat_checkbox, icon_text, loading_slider, oiliness_slider, opacity_slider, size_slider, taper_controls, thickness_slider,
+    tool_icon,
 };
 use crate::settings::ToolStart;
 use crate::tools::{Tool, ToolState};
@@ -87,8 +88,12 @@ impl OxideApp {
         });
         ui.add_space(4.0);
 
-        brush_combo(ui, "start-brush", &self.presets, &mut state.shape, &mut brush);
-        start_controls(ui, tool, &mut state);
+        if tool == Tool::Fill {
+            fill_controls(ui, &mut state);
+        } else {
+            brush_combo(ui, "start-brush", &self.presets, &mut state.shape, &mut brush);
+            start_controls(ui, tool, &mut state);
+        }
 
         if (state, brush.clone()) != before {
             self.app_settings.set_tool_start(tool, Some(ToolStart::new(&state, brush.clone())));

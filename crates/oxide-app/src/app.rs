@@ -6,6 +6,7 @@ pub use canvas_view::ViewXform;
 mod bench;
 mod export_dialog;
 mod files;
+mod fill_tool;
 mod hatch;
 mod help;
 mod layers;
@@ -165,6 +166,8 @@ pub struct OxideApp {
     last_paint_mode: PaintMode,
     /// ⌘-drag on the canvas: size and loading when the drag started.
     adjust_drag: Option<(egui::Pos2, f32, f32)>,
+    /// Fill tool: the button is still down from the click that filled (one fill per click).
+    fill_down: bool,
     /// The drawing tablet: pressure, tilt, rotation.
     pen: PenInput,
     show_pen_settings: bool,
@@ -463,6 +466,7 @@ impl OxideApp {
             mode_key: None,
             last_paint_mode: PaintMode::PaintMix,
             adjust_drag: None,
+            fill_down: false,
             show_pen_settings: false,
             settings: Default::default(),
             transform: None,

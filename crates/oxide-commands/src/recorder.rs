@@ -575,7 +575,7 @@ fn command_tool_name(tool: Tool) -> Option<&'static str> {
         Tool::Smudge => "smudge",
         Tool::Knife => "knife",
         Tool::Hatch => "hatch",
-        Tool::Select | Tool::Picker => return None,
+        Tool::Fill | Tool::Select | Tool::Picker => return None,
     })
 }
 

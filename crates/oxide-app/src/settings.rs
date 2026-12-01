@@ -188,6 +188,13 @@ pub struct ToolStart {
     pub paint_mode: PaintMode,
     #[serde(default)]
     pub scrape: bool,
+    /// Fill tool: tolerance, grow and wet paint.
+    #[serde(default = "default_tolerance")]
+    pub tolerance: f32,
+    #[serde(default = "default_grow")]
+    pub grow: u32,
+    #[serde(default)]
+    pub wet_fill: bool,
     /// The brush shape (size, hardness, taper, pressure response, …).
     pub shape: BrushPreset,
 }
@@ -203,6 +210,9 @@ impl ToolStart {
             flat: state.flat,
             paint_mode: state.paint_mode,
             scrape: state.scrape,
+            tolerance: state.tolerance,
+            grow: state.grow,
+            wet_fill: state.wet_fill,
             shape: BrushPreset::from_shape("", "", &state.shape),
         }
     }
@@ -218,8 +228,19 @@ impl ToolStart {
             thickness: self.thickness,
             flat: self.flat,
             scrape: self.scrape,
+            tolerance: self.tolerance,
+            grow: self.grow,
+            wet_fill: self.wet_fill,
         }
     }
+}
+
+fn default_tolerance() -> f32 {
+    oxide_engine::FillOptions::default().tolerance
+}
+
+fn default_grow() -> u32 {
+    oxide_engine::FillOptions::default().grow
 }
 
 impl Default for AppSettings {

@@ -5,7 +5,7 @@
 //! the tip looks like. A **medium** (oils & acrylics, ink, pencil, ...) says
 //! how the paint behaves. Any medium can use any brush preset.
 
-use oxide_engine::{Bristles, Brush, Color, PaintMode, Rotation, TaperEnds, Tip};
+use oxide_engine::{Bristles, Brush, Color, FillOptions, PaintMode, Rotation, TaperEnds, Tip};
 
 /// How thick Oils & Acrylics paint is at Thickness 1 (the brush's impasto build).
 pub const OIL_THICKNESS_MAX: f32 = 0.13;
@@ -25,13 +25,16 @@ pub enum Tool {
     /// Engraving-style hatching: draw two guide curves and evenly spaced,
     /// tapered lines fill the space between them (ink, dry).
     Hatch,
+    /// Paint bucket: fills the connected area around a click with the
+    /// current color, bounded by everything you see.
+    Fill,
     /// Make selections (rectangle, ellipse, lasso); painting stays inside them.
     Select,
     Picker,
 }
 
 impl Tool {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
     pub const ALL: [Tool; Tool::COUNT] = [
         Tool::OilsAcrylics,
         Tool::Ink,
@@ -42,6 +45,7 @@ impl Tool {
         Tool::Smudge,
         Tool::Knife,
         Tool::Hatch,
+        Tool::Fill,
         Tool::Select,
         Tool::Picker,
     ];
@@ -62,6 +66,7 @@ impl Tool {
             Tool::Smudge => "Smudge",
             Tool::Knife => "Knife",
             Tool::Hatch => "Hatch",
+            Tool::Fill => "Fill",
             Tool::Select => "Select",
             Tool::Picker => "Picker",
         }
@@ -79,6 +84,7 @@ impl Tool {
             Tool::Smudge => "S",
             Tool::Knife => "K",
             Tool::Hatch => "H",
+            Tool::Fill => "F",
             Tool::Select => "L",
             Tool::Picker => "I",
         }
@@ -120,7 +126,7 @@ impl Tool {
             }
             // Hatch lines: crisp engraver lines that taper at both ends.
             Tool::Hatch => (BrushShape { taper: 0.6, ..shape(2.0, 1.0, 0.05, 0.2) }, 1.0, 1.0, 0.0),
-            Tool::Picker | Tool::Select => (shape(1.0, 1.0, 0.1, 0.0), 1.0, 1.0, 0.0),
+            Tool::Picker | Tool::Select | Tool::Fill => (shape(1.0, 1.0, 0.1, 0.0), 1.0, 1.0, 0.0),
         };
         // How each medium responds to pen pressure (size, opacity), like the
         // real thing: ink and oils thicken, pencil and airbrush darken.
@@ -136,7 +142,7 @@ impl Tool {
             Tool::Eraser => (0.6, 0.3),
             Tool::Smudge => (0.4, 0.6),
             Tool::Knife => (0.2, 0.0),
-            Tool::Picker | Tool::Select => (0.0, 0.0),
+            Tool::Picker | Tool::Select | Tool::Fill => (0.0, 0.0),
         };
         let shape = BrushShape { size_pressure, opacity_pressure, ..shape };
         // Oils go on with some body, knife paint thick; other media are flat.
@@ -145,12 +151,26 @@ impl Tool {
             Tool::Knife => 0.9,
             _ => 0.0,
         };
-        ToolState { shape, opacity, loading, oiliness, paint_mode: PaintMode::PaintMix, erase: false, thickness, flat: false, scrape: false }
+        let fill = FillOptions::default();
+        ToolState {
+            shape,
+            opacity,
+            loading,
+            oiliness,
+            paint_mode: PaintMode::PaintMix,
+            erase: false,
+            thickness,
+            flat: false,
+            scrape: false,
+            tolerance: fill.tolerance,
+            grow: fill.grow,
+            wet_fill: fill.wet,
+        }
     }
 }
 
 /// Tools shown in the panel but not built yet, so the roadmap is visible.
-pub const FUTURE_TOOLS: [&str; 3] = ["Pastel", "Blend", "Fill"];
+pub const FUTURE_TOOLS: [&str; 2] = ["Pastel", "Blend"];
 
 /// What the brush tip looks like. Brush presets are shapes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -243,9 +263,20 @@ pub struct ToolState {
     pub flat: bool,
     /// Knife: scrape wet paint off instead of spreading paint.
     pub scrape: bool,
+    /// Fill: how different a color may be and still be filled, 0..=1.
+    pub tolerance: f32,
+    /// Fill: grow the area by this many pixels, to tuck under line edges.
+    pub grow: u32,
+    /// Fill: the color goes on as wet paint (blendable) instead of dry.
+    pub wet_fill: bool,
 }
 
 impl ToolState {
+    /// The Fill tool's settings as engine fill options.
+    pub fn fill_options(&self) -> FillOptions {
+        FillOptions { tolerance: self.tolerance, grow: self.grow, wet: self.wet_fill, opacity: self.opacity }
+    }
+
     /// Combine this tool's settings with a color into an engine brush.
     pub fn brush(&self, tool: Tool, color: Color) -> Brush {
         let s = self.shape;
