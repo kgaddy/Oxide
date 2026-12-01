@@ -11,7 +11,7 @@ use super::{Command, OxideApp, to_color32};
 use crate::color_wheel::{classic_picker, color_wheel};
 use crate::panel_layout::{SavedPopover, Section, Side};
 use crate::presets::{THUMB_H, THUMB_W};
-use crate::tools::{BrushShape, FUTURE_TOOLS, SWATCHES, Tool, ToolState};
+use crate::tools::{BrushShape, FUTURE_TOOLS, SWATCHES, Tool, ToolState, WaterMode};
 
 /// One open popover in the minimal layout.
 #[derive(Clone, Copy)]
@@ -304,6 +304,9 @@ impl OxideApp {
         if tool == Tool::Hatch {
             ui.add_space(4.0);
             self.hatch_properties(ui);
+        }
+        if tool == Tool::Watercolor {
+            watercolor_controls(ui, &mut self.tool_states[tool.index()]);
         }
         if tool.paints() || tool == Tool::Smudge {
             self.mouse_pressure_slider(ui);
@@ -904,6 +907,36 @@ pub(super) fn size_slider(ui: &mut egui::Ui, state: &mut ToolState) {
     ui.add(egui::Slider::new(&mut state.shape.radius, 0.5..=200.0).logarithmic(true).text("Size"));
 }
 
+/// The Watercolor tool's settling: water, edge darkening, granulation.
+pub(super) fn watercolor_controls(ui: &mut egui::Ui, state: &mut ToolState) {
+    ui.horizontal(|ui| {
+        for (mode, hint) in [
+            (WaterMode::Paint, "Paint with pigment and water"),
+            (WaterMode::Water, "Clear water: softens and re-wets dried paint, spreads and lightens wet paint, and blooms in a half-dry wash"),
+            (WaterMode::Lift, "A damp brush that takes color off: wet paint easily, dried paint gently"),
+        ] {
+            ui.selectable_value(&mut state.water_mode, mode, mode.label()).on_hover_text(hint);
+        }
+    });
+    ui.add(egui::Slider::new(&mut state.water, 0.0..=1.0).text("Water"))
+        .on_hover_text("How far the pigment spreads when the stroke settles, and how much it bleeds into wet paint it touches");
+    ui.add(egui::Slider::new(&mut state.edges, 0.0..=1.0).text("Edge darkening"))
+        .on_hover_text("How much pigment gathers at the edges of the wash as it dries");
+    ui.add(egui::Slider::new(&mut state.granulation, 0.0..=1.0).text("Granulation"))
+        .on_hover_text("How much pigment settles into the paper's grain (strongest on rough paper)");
+    let mut drying_on = state.drying > 0.0;
+    ui.horizontal(|ui| {
+        if ui.checkbox(&mut drying_on, "Dries by itself").on_hover_text("Washes dry over time. Off = they stay wet until you Dry the layer (⌘D)").changed() {
+            state.drying = if drying_on { crate::tools::DEFAULT_DRYING } else { 0.0 };
+        }
+        if drying_on {
+            ui.add(egui::Slider::new(&mut state.drying, 5.0..=120.0).suffix(" s").max_decimals(0))
+                .on_hover_text("How long a soaked wash takes to dry. Drop clear water into a half-dry wash for a backrun (bloom).");
+        }
+    });
+    ui.weak("Wet washes bleed into each other. Half-dry ones bloom when water is dropped in; dry ones are glazed over.");
+}
+
 /// The Fill tool's settings: tolerance, grow, opacity and wet paint.
 pub(super) fn fill_controls(ui: &mut egui::Ui, state: &mut ToolState) {
     let mut tolerance = state.tolerance * 100.0;
@@ -924,6 +957,8 @@ pub(super) fn fill_controls(ui: &mut egui::Ui, state: &mut ToolState) {
 pub(super) fn opacity_slider(ui: &mut egui::Ui, tool: Tool, state: &mut ToolState) {
     if tool == Tool::Smudge {
         ui.add(egui::Slider::new(&mut state.oiliness, 0.05..=1.0).text("Strength")).on_hover_text("How far the smudge drags the paint");
+    } else if tool == Tool::Watercolor {
+        ui.add(egui::Slider::new(&mut state.opacity, 0.01..=1.0).text("Pigment")).on_hover_text("How strong the wash is: low = a pale, transparent wash");
     } else {
         ui.add(egui::Slider::new(&mut state.opacity, 0.01..=1.0).text("Opacity"));
     }
@@ -1049,6 +1084,7 @@ pub(super) fn tool_icon(tool: Tool) -> &'static str {
     use egui_phosphor::regular as icon;
     match tool {
         Tool::OilsAcrylics => icon::PAINT_BRUSH_BROAD,
+        Tool::Watercolor => icon::DROP,
         Tool::Ink => icon::PEN_NIB,
         Tool::Pencil => icon::PENCIL_SIMPLE,
         Tool::Marker => icon::HIGHLIGHTER,

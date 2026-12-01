@@ -195,6 +195,17 @@ pub struct ToolStart {
     pub grow: u32,
     #[serde(default)]
     pub wet_fill: bool,
+    /// Watercolor: water, edge darkening and granulation.
+    #[serde(default = "default_water")]
+    pub water: f32,
+    #[serde(default = "default_edges")]
+    pub edges: f32,
+    #[serde(default = "default_granulation")]
+    pub granulation: f32,
+    #[serde(default)]
+    pub water_mode: crate::tools::WaterMode,
+    #[serde(default = "default_drying")]
+    pub drying: f32,
     /// The brush shape (size, hardness, taper, pressure response, …).
     pub shape: BrushPreset,
 }
@@ -213,6 +224,11 @@ impl ToolStart {
             tolerance: state.tolerance,
             grow: state.grow,
             wet_fill: state.wet_fill,
+            water: state.water,
+            edges: state.edges,
+            granulation: state.granulation,
+            water_mode: state.water_mode,
+            drying: state.drying,
             shape: BrushPreset::from_shape("", "", &state.shape),
         }
     }
@@ -231,8 +247,29 @@ impl ToolStart {
             tolerance: self.tolerance,
             grow: self.grow,
             wet_fill: self.wet_fill,
+            water: self.water,
+            edges: self.edges,
+            granulation: self.granulation,
+            water_mode: self.water_mode,
+            drying: self.drying,
         }
     }
+}
+
+fn default_drying() -> f32 {
+    crate::tools::DEFAULT_DRYING
+}
+
+fn default_water() -> f32 {
+    oxide_engine::WaterSettle::default().water
+}
+
+fn default_edges() -> f32 {
+    oxide_engine::WaterSettle::default().edges
+}
+
+fn default_granulation() -> f32 {
+    oxide_engine::WaterSettle::default().granulation
 }
 
 fn default_tolerance() -> f32 {

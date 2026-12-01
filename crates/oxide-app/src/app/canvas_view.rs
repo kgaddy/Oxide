@@ -140,7 +140,7 @@ impl OxideApp {
                         }
                     }
                     _ if !blocked => {
-                        let erasing = self.tool == Tool::Eraser || (self.tool.is_wet_medium() && self.state().erase);
+                        let erasing = self.state().erases(self.tool);
                         let mode = if erasing { DabMode::Erase } else { DabMode::Paint };
                         // Tracing: each stroke takes its color from the reference photo where it starts.
                         if self.stroke.is_none()
@@ -151,6 +151,8 @@ impl OxideApp {
                             self.set_color(c);
                         }
                         let brush = self.stroke_brush();
+                        // Watercolor's settled preview comes off first (it went on last).
+                        self.drop_water_preview();
                         match &mut self.stroke {
                             None => {
                                 let point = self.stabilizer.start(point);
@@ -188,6 +190,8 @@ impl OxideApp {
                                 self.stroke_preview = stroke.preview(canvas, &brush);
                             }
                         }
+                        // Watercolor: show the stroke as it will settle.
+                        self.show_water_preview(p.x, p.y);
                     }
                     _ => {}
                 }
@@ -197,6 +201,7 @@ impl OxideApp {
                 if let Some(mut stroke) = self.stroke.take() {
                     // Swap the preview for the real ending: the lift-off taper.
                     let brush = self.stroke_brush();
+                    self.drop_water_preview();
                     if let Some(preview) = self.stroke_preview.take() {
                         preview.restore(self.document.active_canvas());
                     }
@@ -213,6 +218,19 @@ impl OxideApp {
                         }
                     }
                     stroke.finish(self.document.active_canvas(), &brush);
+                    // Watercolor: the stroke's water settles (one undo step with the stroke).
+                    let debug_water = std::env::var_os("OXIDE_DEBUG_WATER").is_some();
+                    if self.state().settles(self.tool) {
+                        let settle = self.state().water_settle();
+                        let started = std::time::Instant::now();
+                        let report = self.document.settle_watercolor(settle);
+                        if debug_water {
+                            eprintln!("[water] settled in {:.1} ms: {report}", started.elapsed().as_secs_f32() * 1000.0);
+                        }
+                    } else if debug_water {
+                        let mode = if self.tool.is_watercolor() { format!("{:?}", self.state().water_mode) } else { String::new() };
+                        eprintln!("[water] not settled: tool {} {mode}, radius {:.0}", self.tool.label(), self.state().shape.radius);
+                    }
                     // A dirty brush keeps the paint it picked up for the next stroke.
                     if self.tool.is_wet_medium() && self.dirty_brush {
                         self.carried_color = stroke.carried_color();

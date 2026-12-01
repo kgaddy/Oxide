@@ -74,6 +74,9 @@ struct LayerInfo {
     /// How much of that thickness is still wet (same format), only if any is.
     #[serde(default)]
     wet_relief: Option<String>,
+    /// Watercolor: how wet the paper is (same format), only if any is.
+    #[serde(default)]
+    water: Option<String>,
     #[serde(default)]
     locked: bool,
     #[serde(default)]
@@ -182,6 +185,7 @@ impl Document {
                     wet_pixels: layer.canvas.has_wet_paint().then(|| format!("layers/{i}.wet.f32")),
                     relief: layer.canvas.relief().iter().any(|&h| h > 0.0).then(|| format!("layers/{i}.relief.f32")),
                     wet_relief: layer.canvas.wet_relief().iter().any(|&h| h > 0.0).then(|| format!("layers/{i}.wet-relief.f32")),
+                    water: layer.canvas.water().iter().any(|&w| w > 0.0).then(|| format!("layers/{i}.water.f32")),
                     locked: layer.locked,
                     lock_transparency: layer.lock_transparency(),
                     tracing: layer.tracing,
@@ -205,7 +209,9 @@ impl Document {
                 zip.write_all(&pixels_to_bytes(layer.canvas.wet_pixels()))?;
             }
             let mask: &[f32] = layer.mask.as_ref().map_or(&[], |m| m.data.as_slice());
-            for (path, values) in [(&info.relief, layer.canvas.relief()), (&info.wet_relief, layer.canvas.wet_relief()), (&info.mask, mask)] {
+            let layer_files =
+                [(&info.relief, layer.canvas.relief()), (&info.wet_relief, layer.canvas.wet_relief()), (&info.water, layer.canvas.water()), (&info.mask, mask)];
+            for (path, values) in layer_files {
                 if let Some(path) = path {
                     zip.start_file(path.as_str(), deflated)?;
                     zip.write_all(&values.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>())?;
@@ -268,6 +274,9 @@ impl Document {
                     None => None,
                 };
                 canvas.set_relief(relief, wet_relief);
+            }
+            if let Some(path) = &info.water {
+                canvas.set_water(Some(read_floats(&mut zip, path, pixel_count, &info.name)?));
             }
             canvas.take_changed();
             canvas.set_preserve_alpha(info.lock_transparency);

@@ -105,12 +105,16 @@ impl OxideServer {
         run(&self.session, Command::SetColor(a))
     }
 
-    #[tool(description = "Choose the medium: oils (wet), ink, pencil, marker, airbrush, eraser, smudge, knife, hatch (tapered engraving lines).")]
+    #[tool(
+        description = "Choose the medium: oils (wet), watercolor (washes that settle and bleed when wet), ink, pencil, marker, airbrush, eraser, smudge, knife, hatch (tapered engraving lines)."
+    )]
     async fn set_tool(&self, Parameters(a): Parameters<SetToolArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::SetTool(a))
     }
 
-    #[tool(description = "Oils paint mode: paint, paint_mix, paint_blend, blend, or erase.")]
+    #[tool(
+        description = "Paint mode. Oils: paint, paint_mix, paint_blend, blend, or erase. Knife: spread or scrape. Watercolor: paint, water (clear water), or lift."
+    )]
     async fn set_paint_mode(&self, Parameters(a): Parameters<SetPaintModeArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::SetPaintMode(a))
     }
@@ -137,6 +141,13 @@ impl OxideServer {
     )]
     async fn fill(&self, Parameters(a): Parameters<FillArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::Fill(a))
+    }
+
+    #[tool(
+        description = "Watercolor: let washes dry for a number of seconds (they don't dry by themselves here). Half-dry washes (about let_dry 15) make backruns when water is dropped in; dry ones are glazed over."
+    )]
+    async fn let_dry(&self, Parameters(a): Parameters<LetDryArgs>) -> Result<CallToolResult, McpError> {
+        run(&self.session, Command::LetDry(a))
     }
 
     #[tool(description = "Pick the color at a point as the current color: from the painting (default) or the reference photo.")]

@@ -27,6 +27,7 @@ pub enum QuickItem {
     HatchOptions,
     SelectOptions,
     FillOptions,
+    WatercolorOptions,
     PickerSample,
     // Color.
     Colors,
@@ -62,7 +63,7 @@ impl QuickGroup {
 }
 
 impl QuickItem {
-    pub const ALL: [QuickItem; 24] = [
+    pub const ALL: [QuickItem; 25] = [
         QuickItem::Brush,
         QuickItem::Size,
         QuickItem::Opacity,
@@ -77,6 +78,7 @@ impl QuickItem {
         QuickItem::HatchOptions,
         QuickItem::SelectOptions,
         QuickItem::FillOptions,
+        QuickItem::WatercolorOptions,
         QuickItem::PickerSample,
         QuickItem::Colors,
         QuickItem::Wheel,
@@ -94,6 +96,7 @@ impl QuickItem {
             QuickItem::Brush => "Brush",
             QuickItem::Size => "Size",
             QuickItem::Opacity if tool == Tool::Smudge => "Strength",
+            QuickItem::Opacity if tool == Tool::Watercolor => "Pigment",
             QuickItem::Opacity => "Opacity",
             QuickItem::Taper => "Taper",
             QuickItem::PaintMode if tool == Tool::Knife => "Spread / Scrape",
@@ -107,6 +110,7 @@ impl QuickItem {
             QuickItem::HatchOptions => "Hatch settings",
             QuickItem::SelectOptions => "Selection options",
             QuickItem::FillOptions => "Fill settings",
+            QuickItem::WatercolorOptions => "Water, edges & granulation",
             QuickItem::PickerSample => "Sample size",
             QuickItem::Colors => "Current colors",
             QuickItem::Wheel => "Color wheel",
@@ -141,6 +145,7 @@ impl QuickItem {
             HatchKind | HatchOptions => tool == Tool::Hatch,
             SelectOptions => tool == Tool::Select,
             FillOptions => tool == Tool::Fill,
+            WatercolorOptions => tool == Tool::Watercolor,
             PickerSample => tool == Tool::Picker,
             _ => true,
         }
@@ -156,6 +161,7 @@ impl QuickItem {
             Tool::Hatch => vec![HatchKind, Size, Taper, HatchOptions, Colors],
             Tool::Eraser => vec![Brush, Size, Opacity],
             Tool::Smudge => vec![Brush, Size, Opacity, Dry],
+            Tool::Watercolor => vec![Brush, Size, Opacity, WatercolorOptions, Colors, Pigments, Dry],
             Tool::Fill => vec![FillOptions, Colors, Pigments, RecentColors],
             Tool::Select => vec![SelectOptions],
             Tool::Picker => vec![PickerSample, Colors, RecentColors],

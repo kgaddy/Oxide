@@ -45,6 +45,7 @@ impl Document {
             wet: Vec::with_capacity(w * region.height()),
             relief: Vec::with_capacity(w * region.height()),
             wet_relief: Vec::with_capacity(w * region.height()),
+            water: Vec::with_capacity(w * region.height()),
         };
         let all = layer.canvas.read_region(region);
         for (n, ((d, wt), (r, wr))) in all.dry.iter().zip(&all.wet).zip(all.relief.iter().zip(&all.wet_relief)).enumerate() {
@@ -54,6 +55,7 @@ impl Document {
             b.wet.push(scale(*wt, k));
             b.relief.push(r * k);
             b.wet_relief.push(wr * k);
+            b.water.push(all.water[n] * k);
         }
         // Nothing painted there? Nothing to copy.
         b.dry.iter().chain(&b.wet).any(|p| p[3] > 0.0).then_some(Clip { x: region.x0, y: region.y0, w, h: region.height(), buffers: b })
@@ -96,7 +98,7 @@ impl Document {
             })
             .collect();
         let n = w * h;
-        let buffers = Buffers { dry: pixels, wet: vec![[0.0; 4]; n], relief: vec![0.0; n], wet_relief: vec![0.0; n] };
+        let buffers = Buffers { dry: pixels, wet: vec![[0.0; 4]; n], relief: vec![0.0; n], wet_relief: vec![0.0; n], water: vec![0.0; n] };
         self.paste_buffers(w, h, &buffers, None);
         true
     }
@@ -113,7 +115,13 @@ impl Document {
         // Crop to the canvas if the clip is bigger.
         let rows = |v: &[[f32; 4]]| (0..h).flat_map(|r| v[r * clip_w..r * clip_w + w].iter().copied()).collect::<Vec<_>>();
         let rows1 = |v: &[f32]| (0..h).flat_map(|r| v[r * clip_w..r * clip_w + w].iter().copied()).collect::<Vec<_>>();
-        let b = Buffers { dry: rows(&buffers.dry), wet: rows(&buffers.wet), relief: rows1(&buffers.relief), wet_relief: rows1(&buffers.wet_relief) };
+        let b = Buffers {
+            dry: rows(&buffers.dry),
+            wet: rows(&buffers.wet),
+            relief: rows1(&buffers.relief),
+            wet_relief: rows1(&buffers.wet_relief),
+            water: rows1(&buffers.water),
+        };
         layer.canvas.write_region(Region::new(x, y, x + w, y + h), &b);
         layer.canvas.take_changed();
         self.insert_layer(layer);

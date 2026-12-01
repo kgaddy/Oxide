@@ -200,6 +200,11 @@ fn engraver(name: &str, radius: f32, taper: f32) -> BrushPreset {
     BrushPreset { taper, ..builtin(name, radius, 1.0, 0.05, 1.0, 0.0) }
 }
 
+/// A built-in watercolor brush: tapered ends, a slightly ragged edge.
+fn watercolor(preset: BrushPreset, taper: f32, roughness: f32, streaks: f32) -> BrushPreset {
+    BrushPreset { taper, roughness, streaks, ..preset }
+}
+
 /// A built-in bristle brush (separate hairs).
 fn hairs(preset: BrushPreset, count: u32, thickness: f32, spread: f32, stiffness: f32) -> BrushPreset {
     BrushPreset { bristles: Some(Bristles { count, thickness, spread, stiffness }), ..preset }
@@ -211,6 +216,7 @@ pub const MY_BRUSHES: &str = "My Brushes";
 /// Which group a built-in preset belongs to.
 fn builtin_group(preset: &BrushPreset) -> &'static str {
     match preset.name.as_str() {
+        "Wash Round" | "Pointed Round" | "Rigger" | "Flat Wash" | "Mop" | "Dry Wash" => "Watercolor",
         "Flat" | "Filbert" | "Chisel" | "Nib" => "Flat & Filbert",
         "Knife" | "Rough Knife" => "Knife",
         _ if preset.taper > 0.0 => "Engraving",
@@ -260,6 +266,14 @@ fn builtin_list() -> Vec<BrushPreset> {
         follow(hairs(builtin("Bristle Filbert", 16.0, 0.7, 0.05, 0.6, 0.0), 64, 0.5, 0.5, 0.55)),
         follow(hairs(builtin("Sparse Flat", 18.0, 0.7, 0.05, 0.3, 0.0), 18, 0.2, 0.6, 0.6)),
         hairs(builtin("Soft Hair Round", 12.0, 0.7, 0.05, 1.0, 0.0), 90, 0.6, 0.8, 0.25),
+        // Watercolor brushes: soft-hair shapes that taper at the ends (made for
+        // the Watercolor tool, but any tool can use them).
+        watercolor(builtin("Wash Round", 22.0, 0.75, 0.04, 1.0, 0.0), 0.3, 0.15, 0.0),
+        watercolor(builtin("Pointed Round", 9.0, 0.85, 0.04, 1.0, 0.0), 0.6, 0.08, 0.0),
+        watercolor(builtin("Rigger", 3.0, 0.9, 0.04, 1.0, 0.0), 0.75, 0.05, 0.0),
+        follow(watercolor(builtin("Flat Wash", 30.0, 0.8, 0.04, 0.3, 0.0), 0.0, 0.12, 0.0)),
+        watercolor(builtin("Mop", 45.0, 0.6, 0.04, 1.0, 0.0), 0.25, 0.3, 0.0),
+        follow(BrushPreset { streaks: 0.85, rough_ends: 0.6, ..watercolor(builtin("Dry Wash", 22.0, 0.75, 0.04, 0.6, 0.0), 0.15, 0.55, 0.0) }),
         // Texture tips (images stamped along the stroke, turned at random).
         textured(builtin("Sponge", 26.0, 0.7, 0.3, 1.0, 0.0), Tip::Sponge, 1.0, 0.3, 0.1),
         textured(builtin("Chalk", 10.0, 0.7, 0.08, 1.0, 0.0), Tip::Chalk, 1.0, 0.1, 0.0),
@@ -341,6 +355,8 @@ mod tests {
         assert_eq!(group("Bristle Flat"), "Bristle");
         assert_eq!(group("Knife"), "Knife");
         assert_eq!(group("Sponge"), "Texture");
+        assert_eq!(group("Wash Round"), "Watercolor");
+        assert_eq!(group("Dry Wash"), "Watercolor");
         assert!(presets.iter().all(|p| !p.group.is_empty()));
     }
 

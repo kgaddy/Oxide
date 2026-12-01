@@ -21,11 +21,12 @@ mod stroke;
 mod tip;
 mod tips;
 mod transform;
+pub mod watercolor;
 
 pub use blend::{BlendMode, blend};
 pub use brush::{Bristles, Brush, PaintMode, Rotation, TaperEnds};
 pub use canvas::{Buffers, Canvas, Color, DabMode, DabStyle, Flow, MAX_RELIEF, ReliefDab, Wetness};
-pub use document::{Clip, DEFAULT_DPI, Document, FillOptions, Layer, LayerGroup, LayerMask, MAX_FILL_GROW};
+pub use document::{Clip, DEFAULT_DPI, Document, FillOptions, Layer, LayerGroup, LayerMask, MAX_FILL_GROW, WaterPreview};
 pub use file::FileError;
 pub use paint::{Mixing, mix_paint};
 /// Exposed for benchmarks (examples/bench_mix.rs).
@@ -39,3 +40,4 @@ pub use stroke::{Preview, Stroke, StrokePoint};
 pub use tip::DabTexture;
 pub use tips::{Tip, TipImage, image_tips, register_tip, unregister_tip};
 pub use transform::Transform;
+pub use watercolor::WaterSettle;

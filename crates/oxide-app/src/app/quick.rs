@@ -3,7 +3,9 @@
 
 use eframe::egui::{self, Rect, Vec2};
 
-use super::panels::{fill_controls, flat_checkbox, loading_slider, oiliness_slider, opacity_slider, size_slider, taper_controls, thickness_slider};
+use super::panels::{
+    fill_controls, flat_checkbox, loading_slider, oiliness_slider, opacity_slider, size_slider, taper_controls, thickness_slider, watercolor_controls,
+};
 use super::{Command, OxideApp};
 use crate::quick_panel::{QuickGroup, QuickItem};
 use crate::tools::Tool;
@@ -51,6 +53,7 @@ impl OxideApp {
             QuickItem::HatchOptions => self.hatch_properties(ui),
             QuickItem::SelectOptions => self.select_properties(ui),
             QuickItem::FillOptions => fill_controls(ui, &mut self.tool_states[i]),
+            QuickItem::WatercolorOptions => watercolor_controls(ui, &mut self.tool_states[i]),
             QuickItem::PickerSample => self.picker_sample(ui),
             QuickItem::Colors => self.current_colors(ui),
             QuickItem::Wheel => self.wheel(ui),

@@ -203,7 +203,7 @@ impl Document {
         let (ku, kb) = if db > 0.0 { (uo * du / db, bo) } else { (uo, bo) };
         let relief = (0..n).map(|i| (u.canvas.relief()[i] * ku * u.mask_at(i) + b.canvas.relief()[i] * kb * b.mask_at(i)).min(MAX_RELIEF)).collect();
         // (Merging dries the paint, so all of its thickness is dry.)
-        let mut merged = Buffers { dry, wet: vec![[0.0; 4]; n], relief, wet_relief: vec![0.0; n] };
+        let mut merged = Buffers { dry, wet: vec![[0.0; 4]; n], relief, wet_relief: vec![0.0; n], water: vec![0.0; n] };
         // Put the merged pixels into the lower layer (keeping its old ones for undo).
         self.layers[below].canvas.swap_buffers(&mut merged);
         let mut edits = vec![Edit::Wetness { layers: vec![(below, merged)], label: "Merge" }];

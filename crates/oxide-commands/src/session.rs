@@ -17,7 +17,7 @@ use crate::export::{ExportFormat, ExportOptions, export};
 use crate::hatch::{HatchDirection, HatchSettings, hatch_lines_with_edge, paint_hatch};
 use crate::palette::{add_note_line, add_paint_swatch, new_palette, parse_hex, to_hex};
 use crate::presets::{self, BrushPreset};
-use crate::tools::{SWATCHES, Tool, ToolState};
+use crate::tools::{DEFAULT_DRYING, SWATCHES, Tool, ToolState, WaterMode};
 
 /// Safety limits so a runaway caller can't freeze or exhaust the machine.
 pub const MAX_SIDE: u32 = 8192;
@@ -129,6 +129,17 @@ impl Session {
             Command::SetBrush(a) => self.set_brush(a),
             Command::Stroke(a) => self.stroke(a),
             Command::Hatch(a) => self.hatch(a),
+            Command::LetDry(a) => {
+                let drying = a.drying_time.unwrap_or(DEFAULT_DRYING).max(0.1);
+                let seconds = a.seconds.max(0.0);
+                let wet = self.document.evaporate(seconds / drying);
+                let left = self.document.has_water();
+                Ok(Output::Text(match (wet, left) {
+                    (false, _) => "Nothing was wet.".to_string(),
+                    (true, true) => format!("Let it dry {seconds:.1} s; some is still damp."),
+                    (true, false) => format!("Let it dry {seconds:.1} s; it's all dry now."),
+                }))
+            }
             Command::Fill(a) => {
                 let defaults = FillOptions::default();
                 let options = FillOptions {
@@ -449,6 +460,16 @@ impl Session {
     }
 
     fn set_paint_mode(&mut self, mode: &str) -> R {
+        if self.tool == Tool::Watercolor {
+            let water_mode = match mode.to_lowercase().replace(['-', ' '], "_").as_str() {
+                "paint" => WaterMode::Paint,
+                "water" | "clear_water" => WaterMode::Water,
+                "lift" | "lifting" => WaterMode::Lift,
+                _ => return Err(format!("Watercolor's modes are \"paint\", \"water\" (clear water) and \"lift\", not \"{mode}\".")),
+            };
+            self.state_mut().water_mode = water_mode;
+            return Ok(Output::Text(format!("Watercolor: {}", water_mode.label())));
+        }
         if !self.tool.is_wet_medium() {
             return Err("Paint modes are for the oils tool (set_tool \"oils\").".into());
         }
@@ -546,6 +567,18 @@ impl Session {
         if let Some(v) = a.flat {
             s.flat = v
         }
+        if let Some(v) = a.water {
+            s.water = unit(v)
+        }
+        if let Some(v) = a.edge_darkening {
+            s.edges = unit(v)
+        }
+        if let Some(v) = a.granulation {
+            s.granulation = unit(v)
+        }
+        if let Some(v) = a.drying {
+            s.drying = v.clamp(0.0, 600.0)
+        }
         match a.bristles {
             Some(0) => s.shape.bristles = None,
             Some(n) => s.shape.bristles = Some(Bristles { count: n.clamp(4, 300), ..s.shape.bristles.unwrap_or_default() }),
@@ -633,7 +666,7 @@ impl Session {
             brush.colors = self.multicolor.clone();
         }
         brush.mixing = if self.natural_colors { Mixing::Pigment } else { Mixing::Rgb };
-        let erasing = self.tool == Tool::Eraser || (self.tool.is_wet_medium() && self.state().erase);
+        let erasing = self.state().erases(self.tool);
         let mode = if erasing { DabMode::Erase } else { DabMode::Paint };
         let tip = self.carried.filter(|_| self.tool.is_wet_medium() && self.dirty_brush && self.multicolor.is_empty());
         let on_palette = a.target.as_deref() == Some("palette");
@@ -658,6 +691,7 @@ impl Session {
             return Ok(Output::Text(format!("Painted a {}-point stroke on the mask{note}", a.points.len())));
         }
 
+        let settle = self.state().settles(self.tool).then(|| self.state().water_settle());
         let doc: &mut Document = if on_palette { self.document.palette.get_or_insert_with(|| Box::new(new_palette())) } else { &mut self.document };
         let layer = &doc.layers()[doc.active_index()];
         if layer.tracing {
@@ -679,6 +713,9 @@ impl Session {
             stroke.line_to_point(doc.active_canvas(), &brush, *p);
         }
         stroke.finish(doc.active_canvas(), &brush);
+        if let Some(settle) = settle {
+            doc.settle_watercolor(settle);
+        }
         doc.end_stroke();
         doc.seal_history();
         if let Some(c) = traced {
@@ -734,7 +771,7 @@ impl Session {
         }
         let mut brush = self.state().brush(self.tool, self.color);
         brush.mixing = if self.natural_colors { Mixing::Pigment } else { Mixing::Rgb };
-        let erasing = self.tool == Tool::Eraser || (self.tool.is_wet_medium() && self.state().erase);
+        let erasing = self.state().erases(self.tool);
         let mode = if erasing { DabMode::Erase } else { DabMode::Paint };
         self.document.begin_stroke();
         paint_hatch(self.document.active_canvas(), &brush, mode, &lines, &settings, seed);
@@ -989,6 +1026,7 @@ impl Session {
             "size": s.shape.radius, "opacity": s.opacity, "hardness": s.shape.hardness,
             "roundness": s.shape.roundness, "angle": s.shape.angle, "rotation": format!("{:?}", s.shape.rotation),
             "loading": s.loading, "oiliness": s.oiliness, "thickness": s.thickness, "flat": s.flat,
+            "water": s.water, "edge_darkening": s.edges, "granulation": s.granulation, "water_mode": s.water_mode.label().to_lowercase(), "drying": s.drying,
             "paint_mode": if s.erase { "Erase".to_string() } else { format!("{:?}", s.paint_mode) },
             "roughness": s.shape.roughness, "streaks": s.shape.streaks, "lift_off": s.shape.lift_off, "taper": s.shape.taper, "taper_ends": format!("{:?}", s.shape.taper_ends).to_lowercase(), "rough_ends": s.shape.rough_ends, "grain": s.shape.grain,
             "spacing": s.shape.spacing, "tip": s.shape.tip.key(), "jitter_angle": s.shape.jitter_angle, "jitter_size": s.shape.jitter_size, "scatter": s.shape.scatter,
@@ -1030,6 +1068,7 @@ fn color_from(hex: Option<&str>, pigment: Option<&str>) -> Result<Color, String>
 fn parse_tool(name: &str) -> Result<Tool, String> {
     Ok(match name.to_lowercase().replace(['&', ' ', '-'], "_").as_str() {
         "oils" | "oil" | "acrylic" | "acrylics" | "oils_acrylics" | "oils__acrylics" => Tool::OilsAcrylics,
+        "watercolor" | "watercolour" | "water_color" => Tool::Watercolor,
         "ink" => Tool::Ink,
         "pencil" => Tool::Pencil,
         "marker" => Tool::Marker,
@@ -1038,7 +1077,7 @@ fn parse_tool(name: &str) -> Result<Tool, String> {
         "smudge" => Tool::Smudge,
         "knife" | "palette_knife" => Tool::Knife,
         "hatch" | "hatching" | "engraver" => Tool::Hatch,
-        _ => return Err(format!("Unknown tool \"{name}\" (oils, ink, pencil, marker, airbrush, eraser, smudge, knife, hatch).")),
+        _ => return Err(format!("Unknown tool \"{name}\" (oils, watercolor, ink, pencil, marker, airbrush, eraser, smudge, knife, hatch).")),
     })
 }
 
@@ -1101,6 +1140,7 @@ pub const DESCRIBE: &str = "Oxide is a natural-media painting app (oils & acryli
 - Pressure (0–1) per point changes size/opacity/mixing like a pen. Use 3-value points [x, y, pressure] for tapered or expressive strokes; `smooth: true` draws a curve through sparse points.
 - The surface is textured paper/canvas (set_paper); grainy brushes catch its tooth.
 - Layers: add_layer, select_layer, set_layer (name, opacity, visible, locked, lock_transparency, tracing), move_layer, delete_layer, duplicate_layer, merge_down, merge_visible, clear_layer. dry locks wet paint so later strokes glide over it. Merging dries the merged paint.
+- Watercolor: set_tool watercolor lays transparent washes (opacity = how strong the pigment is; 0.3–0.6 for washes). Each stroke settles when it ends: pigment spreads through its water and keeps a crisp, slightly darker edge where the water stops (set_brush water 0–1 = how far it spreads and bleeds, edge_darkening 0–1, granulation 0–1 = pigment settling into the paper grain, best on rough or cold_press paper). The paper stays wet: strokes into a wet wash bleed into it (wet-in-wet). set_paint_mode water paints clear water (re-wets and softens dried paint, spreads and lightens wet paint), lift takes color off (wet paint easily, dried paint gently), paint goes back to pigment. Scripts don't dry by themselves: let_dry seconds (with a 30 s drying time by default) dries washes; at about half dry (let_dry 15) water dropped in makes a backrun (a pale bloom with a dark, ragged rim); fully dry (dry, or let_dry 30) the next wash glazes over it (blue over yellow = green). Use a big, soft-ish brush and broad zig-zag strokes for a flat wash.
 - Fill (paint bucket): fill x, y fills the connected area around the point with the current color, bounded by everything you see (lines on any visible layer stop it); the paint goes on the current layer, so ink lines on one layer and fills on a layer below work. tolerance 0–1 (default 0.2) lets similar colors in; grow 0–10 px (default 1) tucks the fill under soft line edges; wet: true lays wet paint you can blend into with oils; inside the selection only, if there is one.
 - Selections: select (rect / ellipse box, or lasso points; mode replace / add / subtract / intersect) limits painting, fill and clear to that area; selection action all / none / invert / feather / fill / clear. info shows the selection's bounds.
 - copy / cut (the selected part of the current layer, or all of it) and paste (a new layer, same place). With a selection, transform_layer moves only the selected paint (and the selection with it).
@@ -1172,6 +1212,51 @@ mod tests {
         let Output::Json(info) = run(&mut s, r##"{"command": "info"}"##) else { panic!() };
         assert_eq!(info["layers"][1]["wet"], true, "wet fill");
         assert!(s.execute(serde_json::from_str(r##"{"command": "fill", "x": 500, "y": 30}"##).unwrap()).is_err(), "outside the painting");
+    }
+
+    #[test]
+    fn watercolor_commands() {
+        let mut s = Session::new(Document::new(200, 100, Color::WHITE));
+        let Output::Text(t) = run(&mut s, r##"{"command": "set_tool", "tool": "watercolour"}"##) else { panic!() };
+        assert!(t.contains("Watercolor"), "{t}");
+        let Output::Json(b) = run(&mut s, r##"{"command": "set_brush", "size": 15, "water": 0.9, "edge_darkening": 0.2, "granulation": 0}"##) else { panic!() };
+        assert_eq!((b["water"].as_f64(), b["granulation"].as_f64()), (Some(0.9f32 as f64), Some(0.0)));
+        run(&mut s, r##"{"command": "set_color", "pigment": "Ultramarine Blue"}"##);
+        run(&mut s, r##"{"command": "stroke", "points": [[30, 50], [170, 50]]}"##);
+        let Output::Json(info) = run(&mut s, r##"{"command": "info"}"##) else { panic!() };
+        assert_eq!(info["layers"][0]["wet"], true, "watercolor stays wet");
+        run(&mut s, r##"{"command": "undo"}"##);
+        let Output::Json(info) = run(&mut s, r##"{"command": "info"}"##) else { panic!() };
+        assert_eq!(info["layers"][0]["wet"], false, "one undo takes the stroke and its settling");
+    }
+
+    #[test]
+    fn watercolor_water_modes_and_drying() {
+        let mut s = Session::new(Document::new(200, 120, Color::WHITE));
+        run(&mut s, r##"{"command": "set_tool", "tool": "watercolor"}"##);
+        run(&mut s, r##"{"command": "set_color", "pigment": "Ultramarine Blue"}"##);
+        run(&mut s, r##"{"command": "set_brush", "size": 40}"##);
+        run(&mut s, r##"{"command": "stroke", "points": [[20, 60], [180, 60]]}"##);
+        let Output::Text(before) = run(&mut s, r##"{"command": "pick_color", "x": 100, "y": 60}"##) else { panic!() };
+        let Output::Text(t) = run(&mut s, r##"{"command": "let_dry", "seconds": 22}"##) else { panic!() };
+        assert!(t.contains("still damp"), "{t}");
+        let Output::Text(t) = run(&mut s, r##"{"command": "set_paint_mode", "mode": "water"}"##) else { panic!() };
+        assert_eq!(t, "Watercolor: Water");
+        run(&mut s, r##"{"command": "set_brush", "size": 8}"##);
+        run(&mut s, r##"{"command": "stroke", "points": [[100, 59], [100, 61]]}"##);
+        let Output::Text(after) = run(&mut s, r##"{"command": "pick_color", "x": 100, "y": 60}"##) else { panic!() };
+        assert_ne!(before, after, "the water bloomed the half-dry wash");
+        let Output::Text(t) = run(&mut s, r##"{"command": "let_dry", "seconds": 60}"##) else { panic!() };
+        assert!(t.contains("all dry"), "{t}");
+        let Output::Json(info) = run(&mut s, r##"{"command": "info"}"##) else { panic!() };
+        assert_eq!(info["layers"][0]["wet"], false, "dried paper, dried paint");
+        run(&mut s, r##"{"command": "set_paint_mode", "mode": "lift"}"##);
+        assert!(s.execute(serde_json::from_str(r##"{"command": "set_paint_mode", "mode": "scrape"}"##).unwrap()).is_err());
+        run(&mut s, r##"{"command": "set_brush", "size": 10}"##);
+        run(&mut s, r##"{"command": "stroke", "points": [[40, 60], [60, 60]]}"##);
+        let Output::Text(lifted) = run(&mut s, r##"{"command": "pick_color", "x": 50, "y": 60}"##) else { panic!() };
+        let Output::Text(kept) = run(&mut s, r##"{"command": "pick_color", "x": 150, "y": 60}"##) else { panic!() };
+        assert_ne!(lifted, kept, "lifting took some color off");
     }
 
     #[test]

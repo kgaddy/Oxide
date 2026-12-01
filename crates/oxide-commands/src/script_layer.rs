@@ -86,6 +86,7 @@ fn centered(b: &Buffers, sw: usize, sh: usize, w: usize, h: usize) -> Buffers {
             out.wet[to] = b.wet[from];
             out.relief[to] = b.relief[from];
             out.wet_relief[to] = b.wet_relief[from];
+            out.water[to] = b.water[from];
         }
     }
     out

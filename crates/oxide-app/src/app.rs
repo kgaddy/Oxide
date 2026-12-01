@@ -4,6 +4,7 @@ mod brush_creator;
 mod canvas_view;
 pub use canvas_view::ViewXform;
 mod bench;
+mod drying;
 mod export_dialog;
 mod files;
 mod fill_tool;
@@ -22,6 +23,7 @@ mod select_tool;
 mod settings_window;
 mod theming;
 mod transform;
+mod watercolor_preview;
 
 use std::path::PathBuf;
 
@@ -104,6 +106,12 @@ pub struct OxideApp {
     /// The stroke's end drawn ahead of time (held-back lift-off dabs and the
     /// gap to the cursor), restored before the stroke goes on (see `Stroke::preview`).
     stroke_preview: Option<oxide_engine::Preview>,
+    /// Watercolor: the stroke shown settled while it's painted (taken off before each new dab).
+    water_preview: Option<oxide_engine::WaterPreview>,
+    /// Watercolor: how many pixels a live preview can settle in about 8 ms.
+    water_budget: f32,
+    /// Watercolor drying over time: when the paper last dried a little.
+    last_drying: Option<std::time::Instant>,
     /// Keep picked-up paint on the brush between strokes.
     dirty_brush: bool,
     /// The paint left on a dirty brush from the last stroke.
@@ -430,6 +438,9 @@ impl OxideApp {
             recent_colors: Vec::new(),
             stroke: None,
             stroke_preview: None,
+            water_preview: None,
+            water_budget: 300_000.0,
+            last_drying: None,
             dirty_brush: true,
             carried_color: None,
             view: View { fit: true, zoom: 1.0, pan: egui::Vec2::ZERO, last_scale: 1.0, rotation: 0.0, flip: false },
@@ -1183,6 +1194,7 @@ impl eframe::App for OxideApp {
         self.handle_close_request(&ctx);
         self.watch_theme_file(&ctx);
         self.bench_tick(&ctx);
+        self.dry_over_time(&ctx);
         if self.pending.is_none() && !self.new_artwork.open && !self.select_canvas.open && !self.export_dialog.open {
             self.handle_shortcuts(&ctx);
         }

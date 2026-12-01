@@ -19,6 +19,7 @@ use crate::{Brush, Canvas, Color, Region};
 
 mod clipboard;
 mod composite;
+mod drying;
 mod fill;
 mod groups;
 mod layers;
@@ -28,6 +29,7 @@ mod select;
 mod tests;
 mod transforming;
 mod undo;
+mod watercolor;
 
 pub use clipboard::Clip;
 pub use fill::{FillOptions, MAX_FILL_GROW};
@@ -35,6 +37,7 @@ pub(crate) use groups::GroupState;
 pub use groups::LayerGroup;
 pub use masks::LayerMask;
 use transforming::TransformSource;
+pub use watercolor::WaterPreview;
 
 /// One layer of a painting.
 #[derive(Clone)]
@@ -147,6 +150,7 @@ struct StrokeSnapshot {
     wet: Vec<[f32; 4]>,
     relief: Vec<f32>,
     wet_relief: Vec<f32>,
+    water: Vec<f32>,
 }
 
 impl Document {
@@ -289,8 +293,14 @@ impl Document {
         let canvas = &mut self.layers[layer].canvas;
         canvas.take_changed();
         // Reuse the previous snapshot's memory if we have one (saves big allocations).
-        let mut snapshot =
-            self.stroke_snapshot.take().unwrap_or(StrokeSnapshot { layer, dry: Vec::new(), wet: Vec::new(), relief: Vec::new(), wet_relief: Vec::new() });
+        let mut snapshot = self.stroke_snapshot.take().unwrap_or(StrokeSnapshot {
+            layer,
+            dry: Vec::new(),
+            wet: Vec::new(),
+            relief: Vec::new(),
+            wet_relief: Vec::new(),
+            water: Vec::new(),
+        });
         snapshot.layer = layer;
         // Paint only inside the selection.
         canvas.set_clip(self.selection.clone());
@@ -302,6 +312,8 @@ impl Document {
         snapshot.relief.extend_from_slice(canvas.relief());
         snapshot.wet_relief.clear();
         snapshot.wet_relief.extend_from_slice(canvas.wet_relief());
+        snapshot.water.clear();
+        snapshot.water.extend_from_slice(canvas.water());
         self.stroke_snapshot = Some(snapshot);
     }
 
@@ -322,13 +334,20 @@ impl Document {
         let Some(region) = canvas.take_changed() else { return };
         let after = canvas.read_region(region);
         let n = region.width() * region.height();
-        let mut before = Buffers { dry: Vec::with_capacity(n), wet: Vec::with_capacity(n), relief: Vec::with_capacity(n), wet_relief: Vec::with_capacity(n) };
+        let mut before = Buffers {
+            dry: Vec::with_capacity(n),
+            wet: Vec::with_capacity(n),
+            relief: Vec::with_capacity(n),
+            wet_relief: Vec::with_capacity(n),
+            water: Vec::with_capacity(n),
+        };
         for y in region.y0..region.y1 {
             let row = y * self.width + region.x0..y * self.width + region.x1;
             before.dry.extend_from_slice(&snapshot.dry[row.clone()]);
             before.wet.extend_from_slice(&snapshot.wet[row.clone()]);
             before.relief.extend_from_slice(&snapshot.relief[row.clone()]);
-            before.wet_relief.extend_from_slice(&snapshot.wet_relief[row]);
+            before.wet_relief.extend_from_slice(&snapshot.wet_relief[row.clone()]);
+            before.water.extend_from_slice(&snapshot.water[row]);
         }
         self.history.seal();
         self.history.record(Edit::Pixels { layer, region, before, after });
@@ -389,7 +408,7 @@ impl Document {
         let mut changed = Vec::new();
         for i in layers {
             let canvas = &mut self.layers[i].canvas;
-            let has_something_to_move = if to_wet { canvas.dry_pixels().iter().any(|p| p[3] > 0.0) } else { canvas.has_wet_paint() };
+            let has_something_to_move = if to_wet { canvas.dry_pixels().iter().any(|p| p[3] > 0.0) } else { canvas.has_wet_paint() || canvas.has_water() };
             if !has_something_to_move {
                 continue;
             }
@@ -399,7 +418,8 @@ impl Document {
             // Drying doesn't change how thick the paint is, only whether it can still move.
             let relief = canvas.relief().to_vec();
             let wet_relief = if to_wet { relief.clone() } else { vec![0.0; n] };
-            let mut buffers = Buffers { dry, wet, relief, wet_relief };
+            // Drying takes the water too; rewet paint is workable but doesn't flow.
+            let mut buffers = Buffers { dry, wet, relief, wet_relief, water: vec![0.0; n] };
             canvas.swap_buffers(&mut buffers); // now holds the old buffers
             changed.push((i, buffers));
         }

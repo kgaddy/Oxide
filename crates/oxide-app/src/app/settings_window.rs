@@ -6,7 +6,7 @@ use oxide_engine::PaintMode;
 use super::OxideApp;
 use super::panels::{
     brush_combo, fill_controls, flat_checkbox, icon_text, loading_slider, oiliness_slider, opacity_slider, size_slider, taper_controls, thickness_slider,
-    tool_icon,
+    tool_icon, watercolor_controls,
 };
 use crate::settings::ToolStart;
 use crate::tools::{Tool, ToolState};
@@ -147,6 +147,9 @@ fn start_controls(ui: &mut egui::Ui, tool: Tool, state: &mut ToolState) {
         loading_slider(ui, state);
         oiliness_slider(ui, state);
         thickness_slider(ui, state);
+    }
+    if tool == Tool::Watercolor {
+        watercolor_controls(ui, state);
     }
 
     ui.add_space(4.0);

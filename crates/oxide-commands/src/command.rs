@@ -28,6 +28,7 @@ pub enum Command {
     Hatch(HatchArgs),
     PickColor(PickColorArgs),
     Fill(FillArgs),
+    LetDry(LetDryArgs),
     ImportImage(ImportImageArgs),
     ImportTip(PathArgs),
     AddLayer(AddLayerArgs),
@@ -124,7 +125,8 @@ pub struct SetMulticolorArgs {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SetToolArgs {
-    /// "oils" (oils & acrylics, wet), "ink", "pencil", "marker", "airbrush", "eraser", "smudge",
+    /// "oils" (oils & acrylics, wet), "watercolor" (transparent washes that settle when each
+    /// stroke ends and bleed into wet paint; see set_brush water / edge_darkening / granulation), "ink", "pencil", "marker", "airbrush", "eraser", "smudge",
     /// "knife" (palette knife: thick smooth paint; set_paint_mode "scrape" scrapes wet paint off),
     /// or "hatch" (crisp tapered engraving lines; use with the hatch command).
     pub tool: String,
@@ -135,6 +137,7 @@ pub struct SetPaintModeArgs {
     /// Oils: "paint" (pure color), "paint_mix" (firm paints, light mixes), "paint_blend"
     /// (firm paints, light only blends), "blend" (no paint, moves wet paint), or "erase".
     /// Knife: "spread" (lay thick paint) or "scrape" (scrape wet paint off).
+    /// Watercolor: "paint", "water" (clear water) or "lift" (take color off).
     pub mode: String,
 }
 
@@ -208,6 +211,15 @@ pub struct SetBrushArgs {
     pub size_pressure: Option<f32>,
     /// How much pressure changes the opacity 0–1.
     pub opacity_pressure: Option<f32>,
+    /// Watercolor: how far pigment spreads and bleeds into wet paint when the stroke settles, 0–1. Default 0.5.
+    pub water: Option<f32>,
+    /// Watercolor: how much pigment gathers at the edges of a wash, 0–1. Default 0.5.
+    pub edge_darkening: Option<f32>,
+    /// Watercolor: how much pigment settles into the paper's grain, 0–1. Default 0.3.
+    pub granulation: Option<f32>,
+    /// Watercolor (app): seconds for a soaked wash to dry by itself (0 = never). Default 30.
+    /// Scripts and agents don't dry over time; use let_dry.
+    pub drying: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -273,6 +285,17 @@ pub struct PickColorArgs {
     pub y: f32,
     /// "painting" (default: what you see) or "reference" (the tracing layer's photo).
     pub from: Option<String>,
+}
+
+/// Let watercolor dry for a while (it doesn't dry by itself in scripts).
+/// Water dropped into a half-dry wash makes a backrun (a bloom with a dark,
+/// ragged rim); fully dried paint is glazed over instead.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct LetDryArgs {
+    /// How long to let it dry, in seconds.
+    pub seconds: f32,
+    /// Seconds a soaked wash takes to dry completely. Default 30, so 15 s leaves it half-dry.
+    pub drying_time: Option<f32>,
 }
 
 /// Fill the connected area around a point with the current color, like a

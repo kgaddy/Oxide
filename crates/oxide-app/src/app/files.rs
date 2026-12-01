@@ -123,6 +123,7 @@ impl OxideApp {
         }
         self.stroke = None;
         self.stroke_preview = None; // (it belonged to the old document)
+        self.water_preview = None;
         self.saved_state = self.document.state_id();
         self.saved_reference = self.document.reference.clone();
         self.mixing_palette.reset_view();

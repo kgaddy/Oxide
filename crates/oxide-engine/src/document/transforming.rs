@@ -11,6 +11,7 @@ pub(super) struct TransformSource {
     lifted: Option<(Buffers, Buffers, Arc<Vec<f32>>)>,
     has_wet: bool,
     has_relief: bool,
+    has_water: bool,
     /// The box around the paint: what the handles frame.
     bounds: Region,
     /// The transform shown now.
@@ -32,6 +33,7 @@ impl Document {
         let original = layer.canvas.buffers();
         let has_wet = layer.canvas.has_wet_paint();
         let has_relief = original.relief.iter().any(|&h| h > 0.0);
+        let has_water = layer.canvas.has_water();
         // With a selection, only the selected paint moves; the handles frame the selection.
         let (lifted, bounds) = match (&self.selection, self.selection_bounds()) {
             (Some(sel), Some(bounds)) => {
@@ -48,7 +50,8 @@ impl Document {
             }
         };
         self.history.seal();
-        self.transforming = Some(TransformSource { layer: self.active, original, lifted, has_wet, has_relief, bounds, current: Transform::default() });
+        self.transforming =
+            Some(TransformSource { layer: self.active, original, lifted, has_wet, has_relief, has_water, bounds, current: Transform::default() });
         Some(bounds)
     }
 
@@ -74,6 +77,7 @@ impl Document {
                 wet: if src.has_wet { transform::resample(&o.wet, w, h, src.bounds, t) } else { vec![[0.0; 4]; w * h] },
                 relief: if src.has_relief { transform::resample_scalar(&o.relief, w, h, src.bounds, t) } else { vec![0.0; w * h] },
                 wet_relief: if src.has_relief { transform::resample_scalar(&o.wet_relief, w, h, src.bounds, t) } else { vec![0.0; w * h] },
+                water: if src.has_water { transform::resample_scalar(&o.water, w, h, src.bounds, t) } else { vec![0.0; w * h] },
             };
             match &src.lifted {
                 // The moved part goes on top of what stayed behind.
@@ -82,6 +86,7 @@ impl Document {
                     wet: moved.wet.iter().zip(&base.wet).map(|(m, b)| over(*m, *b)).collect(),
                     relief: moved.relief.iter().zip(&base.relief).map(|(m, b)| (m + b).min(MAX_RELIEF)).collect(),
                     wet_relief: moved.wet_relief.iter().zip(&base.wet_relief).map(|(m, b)| (m + b).min(MAX_RELIEF)).collect(),
+                    water: moved.water.iter().zip(&base.water).map(|(m, b)| m.max(*b)).collect(),
                 },
                 None => moved,
             }
@@ -141,5 +146,6 @@ fn scaled_buffers(b: &Buffers, k: impl Fn(usize) -> f32 + Sync) -> Buffers {
         wet: b.wet.par_iter().enumerate().map(|(i, p)| scale(*p, k(i))).collect(),
         relief: b.relief.par_iter().enumerate().map(|(i, h)| h * k(i)).collect(),
         wet_relief: b.wet_relief.par_iter().enumerate().map(|(i, h)| h * k(i)).collect(),
+        water: b.water.par_iter().enumerate().map(|(i, w)| w * k(i)).collect(),
     }
 }

@@ -170,6 +170,13 @@ pub struct Brush {
     /// A palette knife: flat-topped paint with crisp edges, plows hard
     /// through wet paint; with no paint loaded it scrapes wet paint off.
     pub knife: bool,
+    /// Watercolor: how wet the brush leaves the paper (0 = not at all; 1 =
+    /// soaked). Each dab raises the layer's water to this times its coverage.
+    pub water: f32,
+    /// Watercolor lifting (with [`crate::DabMode::Erase`]): a damp brush takes
+    /// pigment off, wet paint easily and dried paint about a third as much, and leaves
+    /// the paint's thickness alone.
+    pub lift: bool,
     /// Wet media: flat paint. Adds no thickness whatever `impasto` says, and
     /// levels the paint it covers (wet or dried) flat, so going over an area
     /// again and again never builds it up.
@@ -219,6 +226,8 @@ impl Default for Brush {
             impasto: 0.0,
             bristles: None,
             knife: false,
+            water: 0.0,
+            lift: false,
             flat: false,
             colors: Vec::new(),
             tip: crate::Tip::Round,

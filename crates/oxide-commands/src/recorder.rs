@@ -19,7 +19,7 @@ use crate::command::*;
 use crate::hatch::{HatchDirection, HatchSettings};
 use crate::palette::to_hex;
 use crate::session::MAX_POINTS;
-use crate::tools::{Tool, ToolState};
+use crate::tools::{DEFAULT_DRYING, Tool, ToolState, WaterMode};
 
 /// A hatch's guide curves: rail A, rail B and the edge, if any.
 pub type Rails<'a> = (&'a [(f32, f32)], &'a [(f32, f32)], Option<&'a [(f32, f32)]>);
@@ -107,6 +107,8 @@ pub struct Recorder {
     // The stroke being recorded:
     points: Vec<Vec<f32>>,
     target: Option<&'static str>,
+    /// Watercolor dried this much (soaked = 1) since the last command.
+    dried: f32,
 }
 
 impl Recorder {
@@ -133,6 +135,7 @@ impl Recorder {
             paper: PaperSettings::default(),
             paper_color: Color::BLACK,
             points: Vec::new(),
+            dried: 0.0,
             target: None,
         };
         r.document_replaced(doc, opened_from);
@@ -457,7 +460,18 @@ impl Recorder {
         }
     }
 
+    /// Watercolor dried by `amount` (soaked = 1) in the app; the script lets
+    /// it dry the same before its next command.
+    pub fn dried(&mut self, amount: f32) {
+        self.dried += amount;
+    }
+
     fn push(&mut self, command: Command) {
+        if self.dried > 0.0 {
+            let seconds = (self.dried * DEFAULT_DRYING * 100.0).round() / 100.0;
+            self.dried = 0.0;
+            self.lines.push(command_line(&Command::LetDry(LetDryArgs { seconds, drying_time: None })));
+        }
         self.lines.push(command_line(&command));
     }
 }
@@ -516,6 +530,9 @@ fn brush_args(was: &ToolState, now: &ToolState) -> Option<SetBrushArgs> {
         rough_ends: f(o.rough_ends, n.rough_ends),
         grain: f(o.grain, n.grain),
         thickness: f(was.thickness, now.thickness),
+        water: f(was.water, now.water),
+        edge_darkening: f(was.edges, now.edges),
+        granulation: f(was.granulation, now.granulation),
         flat: (was.flat != now.flat).then_some(now.flat),
         spacing: f(o.spacing, n.spacing),
         tip: (o.tip != n.tip).then(|| n.tip.key()),
@@ -543,6 +560,11 @@ fn brush_args(was: &ToolState, now: &ToolState) -> Option<SetBrushArgs> {
 fn mode_args(tool: Tool, was: &ToolState, now: &ToolState) -> Vec<&'static str> {
     match tool {
         Tool::Knife if was.scrape != now.scrape => vec![if now.scrape { "scrape" } else { "spread" }],
+        Tool::Watercolor if was.water_mode != now.water_mode => vec![match now.water_mode {
+            WaterMode::Paint => "paint",
+            WaterMode::Water => "water",
+            WaterMode::Lift => "lift",
+        }],
         Tool::OilsAcrylics => {
             let mut modes = Vec::new();
             // Naming a mode also turns Erase off.
@@ -567,6 +589,7 @@ fn mode_args(tool: Tool, was: &ToolState, now: &ToolState) -> Vec<&'static str> 
 fn command_tool_name(tool: Tool) -> Option<&'static str> {
     Some(match tool {
         Tool::OilsAcrylics => "oils",
+        Tool::Watercolor => "watercolor",
         Tool::Ink => "ink",
         Tool::Pencil => "pencil",
         Tool::Marker => "marker",
@@ -643,6 +666,28 @@ mod tests {
     fn lines_read_like_the_python_scripts() {
         let line = command_line(&Command::SetBrush(SetBrushArgs { size: Some(40.0), loading: Some(0.35), ..Default::default() }));
         assert_eq!(line, r#"{"command": "set_brush", "loading": 0.35, "size": 40.0}"#);
+    }
+
+    #[test]
+    fn watercolor_drying_and_modes_are_recorded() {
+        let doc = paper();
+        let mut r = Recorder::start(&doc, None);
+        let mut water = Tool::Watercolor.default_state();
+        water.water_mode = WaterMode::Water;
+        r.begin_stroke(&hand(Tool::Watercolor, &water, Color::BLACK), &doc, None);
+        r.point(StrokePoint::mouse(20.0, 20.0));
+        r.end_stroke();
+        // Half of the drying time passes, then another stroke.
+        r.dried(0.5);
+        r.begin_stroke(&hand(Tool::Watercolor, &water, Color::BLACK), &doc, None);
+        r.point(StrokePoint::mouse(30.0, 20.0));
+        r.end_stroke();
+        let text = r.lines().join("\n");
+        assert!(text.contains(r#"{"command": "set_tool", "tool": "watercolor"}"#), "{text}");
+        assert!(text.contains(r#"{"command": "set_paint_mode", "mode": "water"}"#), "{text}");
+        assert!(text.contains(r#"{"command": "let_dry", "seconds": 15.0}"#), "{text}");
+        let dry_at = text.find("let_dry").unwrap();
+        assert!(text[..dry_at].matches("\"stroke\"").count() == 1, "the drying sits between the two strokes");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! the tip looks like. A **medium** (oils & acrylics, ink, pencil, ...) says
 //! how the paint behaves. Any medium can use any brush preset.
 
-use oxide_engine::{Bristles, Brush, Color, FillOptions, PaintMode, Rotation, TaperEnds, Tip};
+use oxide_engine::{Bristles, Brush, Color, FillOptions, PaintMode, Rotation, TaperEnds, Tip, WaterSettle};
 
 /// How thick Oils & Acrylics paint is at Thickness 1 (the brush's impasto build).
 pub const OIL_THICKNESS_MAX: f32 = 0.13;
@@ -14,6 +14,9 @@ pub const OIL_THICKNESS_MAX: f32 = 0.13;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
     OilsAcrylics,
+    /// Transparent washes that settle when the stroke ends: pigment spreads
+    /// through the water, darkens at the edges and bleeds into wet paint.
+    Watercolor,
     Ink,
     Pencil,
     Marker,
@@ -34,9 +37,10 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
     pub const ALL: [Tool; Tool::COUNT] = [
         Tool::OilsAcrylics,
+        Tool::Watercolor,
         Tool::Ink,
         Tool::Pencil,
         Tool::Marker,
@@ -58,6 +62,7 @@ impl Tool {
     pub fn label(self) -> &'static str {
         match self {
             Tool::OilsAcrylics => "Oils & Acrylics",
+            Tool::Watercolor => "Watercolor",
             Tool::Ink => "Ink",
             Tool::Pencil => "Pencil",
             Tool::Marker => "Marker",
@@ -75,6 +80,7 @@ impl Tool {
     pub fn shortcut(self) -> &'static str {
         match self {
             Tool::OilsAcrylics => "B",
+            Tool::Watercolor => "W",
             Tool::Ink => "N",
             Tool::Pencil => "P",
             Tool::Marker => "M",
@@ -92,12 +98,17 @@ impl Tool {
 
     /// Tools that put the current color on the canvas.
     pub fn paints(self) -> bool {
-        matches!(self, Tool::OilsAcrylics | Tool::Ink | Tool::Pencil | Tool::Marker | Tool::Airbrush | Tool::Knife | Tool::Hatch)
+        matches!(self, Tool::OilsAcrylics | Tool::Watercolor | Tool::Ink | Tool::Pencil | Tool::Marker | Tool::Airbrush | Tool::Knife | Tool::Hatch)
     }
 
     /// Tools whose paint is wet (picks up and drags paint, can run dry).
     pub fn is_wet_medium(self) -> bool {
         matches!(self, Tool::OilsAcrylics | Tool::Knife)
+    }
+
+    /// Watercolor: wet washes that settle when the stroke ends.
+    pub fn is_watercolor(self) -> bool {
+        self == Tool::Watercolor
     }
 
     /// What each tool starts with.
@@ -112,6 +123,9 @@ impl Tool {
                 let natural = BrushShape { roughness: 0.35, streaks: 0.45, taper: 0.2, rough_ends: 0.6, ..shape(14.0, 0.6, 0.04, 0.6) };
                 (natural, 1.0, 0.85, 0.4)
             }
+            // A soft round brush laying a half-strength wash, barely picking up.
+            // (The Wash Round preset: tapered ends and a slightly ragged edge.)
+            Tool::Watercolor => (BrushShape { taper: 0.3, roughness: 0.15, ..shape(22.0, 0.75, 0.04, 0.4) }, 0.5, 1.0, 0.15),
             Tool::Ink => (shape(3.0, 0.95, 0.05, 0.2), 1.0, 1.0, 0.0),
             Tool::Pencil => (shape(1.5, 0.5, 0.1, 0.9), 0.6, 1.0, 0.0),
             Tool::Marker => (shape(12.0, 0.85, 0.05, 0.3), 0.35, 1.0, 0.0),
@@ -132,6 +146,7 @@ impl Tool {
         // real thing: ink and oils thicken, pencil and airbrush darken.
         let (size_pressure, opacity_pressure) = match self {
             Tool::OilsAcrylics => (0.6, 0.3),
+            Tool::Watercolor => (0.5, 0.4),
             // Ink: a light touch thins the line right down (to 10%), for tapers.
             Tool::Ink => (1.0, 0.0),
             // Hatch: pressure carries the Fade toward the second rail.
@@ -152,6 +167,7 @@ impl Tool {
             _ => 0.0,
         };
         let fill = FillOptions::default();
+        let settle = WaterSettle::default();
         ToolState {
             shape,
             opacity,
@@ -165,9 +181,43 @@ impl Tool {
             tolerance: fill.tolerance,
             grow: fill.grow,
             wet_fill: fill.wet,
+            water: settle.water,
+            edges: settle.edges,
+            granulation: settle.granulation,
+            water_mode: WaterMode::Paint,
+            drying: DEFAULT_DRYING,
         }
     }
 }
+
+/// What the Watercolor tool does: paint, clear water, or lift color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaterMode {
+    /// Pigment and water.
+    #[default]
+    Paint,
+    /// Clear water: no pigment. Re-wets dried paint (softening it), spreads
+    /// and lightens wet paint, and makes backruns in half-dry washes.
+    Water,
+    /// A damp brush that takes color off: wet paint easily, dried paint gently.
+    Lift,
+}
+
+impl WaterMode {
+    pub const ALL: [WaterMode; 3] = [WaterMode::Paint, WaterMode::Water, WaterMode::Lift];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WaterMode::Paint => "Paint",
+            WaterMode::Water => "Water",
+            WaterMode::Lift => "Lift",
+        }
+    }
+}
+
+/// How long a soaked watercolor wash takes to dry, in seconds, by default.
+pub const DEFAULT_DRYING: f32 = 30.0;
 
 /// Tools shown in the panel but not built yet, so the roadmap is visible.
 pub const FUTURE_TOOLS: [&str; 2] = ["Pastel", "Blend"];
@@ -269,12 +319,46 @@ pub struct ToolState {
     pub grow: u32,
     /// Fill: the color goes on as wet paint (blendable) instead of dry.
     pub wet_fill: bool,
+    /// Watercolor: how far pigment spreads and bleeds, 0..=1.
+    pub water: f32,
+    /// Watercolor: how much pigment gathers at the wash's edges, 0..=1.
+    pub edges: f32,
+    /// Watercolor: how much pigment settles into the paper's grain, 0..=1.
+    pub granulation: f32,
+    /// Watercolor: paint, clear water or lift.
+    pub water_mode: WaterMode,
+    /// Watercolor: seconds for a soaked wash to dry (0 = never dries by itself).
+    pub drying: f32,
 }
 
 impl ToolState {
     /// The Fill tool's settings as engine fill options.
     pub fn fill_options(&self) -> FillOptions {
         FillOptions { tolerance: self.tolerance, grow: self.grow, wet: self.wet_fill, opacity: self.opacity }
+    }
+
+    /// Does `tool` with these settings take paint off (Eraser, oils' Erase
+    /// mode, watercolor Lift)?
+    pub fn erases(&self, tool: Tool) -> bool {
+        tool == Tool::Eraser || (tool.is_wet_medium() && self.erase) || (tool == Tool::Watercolor && self.water_mode == WaterMode::Lift)
+    }
+
+    /// Should a stroke with these settings settle when it ends (watercolor
+    /// paint or clear water; lifting doesn't)?
+    pub fn settles(&self, tool: Tool) -> bool {
+        tool == Tool::Watercolor && self.water_mode != WaterMode::Lift
+    }
+
+    /// The Watercolor tool's settling settings.
+    pub fn water_settle(&self) -> WaterSettle {
+        WaterSettle {
+            water: self.water,
+            edges: self.edges,
+            granulation: self.granulation,
+            clear_water: self.water_mode == WaterMode::Water,
+            // The effects grow with the brush (sized for the 18 px default).
+            scale: self.shape.radius / 18.0,
+        }
     }
 
     /// Combine this tool's settings with a color into an engine brush.
@@ -317,6 +401,31 @@ impl ToolState {
                 _ => self.thickness,
             };
             brush.flat = self.flat;
+        }
+        if tool == Tool::Watercolor {
+            // A wet, flat wash: no thickness, little pickup, mixes like pigment.
+            brush.loading = self.loading;
+            brush.oiliness = self.oiliness;
+            brush.paint_mode = PaintMode::PaintMix;
+            brush.wet_medium = true;
+            brush.impasto = 0.0;
+            brush.flat = true;
+            match self.water_mode {
+                WaterMode::Paint => brush.water = 1.0,
+                // No pigment of its own; it moves what's there.
+                WaterMode::Water => {
+                    brush.water = 1.0;
+                    brush.loading = 0.0;
+                    brush.paint_mode = PaintMode::Blend;
+                }
+                // A damp brush: lifts color and leaves the paper a little damp.
+                // (Gently, dab by dab: going over an area again lifts more.)
+                WaterMode::Lift => {
+                    brush.water = 0.25;
+                    brush.lift = true;
+                    brush.opacity = self.opacity * 0.1;
+                }
+            }
         }
         if tool == Tool::Knife {
             brush.knife = true;

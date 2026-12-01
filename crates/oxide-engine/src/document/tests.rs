@@ -903,3 +903,273 @@ fn fill_needs_a_paintable_layer() {
     doc.set_locked(0, true);
     assert!(!doc.fill_at(20.0, 20.0, RED, FillOptions::default()));
 }
+
+fn watercolor_brush(color: Color, radius: f32) -> Brush {
+    Brush {
+        color,
+        radius,
+        hardness: 0.75,
+        opacity: 0.5,
+        wet_medium: true,
+        loading: 1.0,
+        oiliness: 0.15,
+        flat: true,
+        spacing: 0.04,
+        water: 1.0,
+        ..Brush::default()
+    }
+}
+
+/// Paint one watercolor stroke from `a` to `b` and let it settle.
+fn wash(doc: &mut Document, brush: &Brush, a: (f32, f32), b: (f32, f32), settle: crate::WaterSettle) {
+    doc.begin_stroke();
+    let mut stroke = Stroke::begin(doc.active_canvas(), brush, DabMode::Paint, a.0, a.1);
+    stroke.line_to(doc.active_canvas(), brush, b.0, b.1);
+    stroke.finish(doc.active_canvas(), brush);
+    doc.settle_watercolor(settle);
+    doc.end_stroke();
+}
+
+const BLUE: Color = Color::rgb(0.1, 0.2, 0.8);
+
+#[test]
+fn watercolor_wash_has_a_crisp_darker_edge() {
+    let mut doc = Document::new(120, 60, Color::WHITE);
+    let s = crate::WaterSettle { water: 0.3, edges: 1.0, granulation: 0.0, ..Default::default() };
+    wash(&mut doc, &watercolor_brush(BLUE, 12.0), (20.0, 30.0), (100.0, 30.0), s);
+    let alpha = |y: usize| doc.layers()[0].canvas.wet_pixels()[y * 120 + 60][3];
+    assert_eq!(alpha(50), 0.0, "nothing beyond the wash");
+    // The wash's last row, and how it compares with the middle.
+    let edge = (30..60).take_while(|&y| alpha(y) > 0.02).last().expect("a wash");
+    assert!(alpha(edge) > 0.15, "the wash ends in a crisp line, not a fade: {}", alpha(edge));
+    assert!(alpha(edge - 1) > alpha(30), "pigment gathers at the edge: {} vs middle {}", alpha(edge - 1), alpha(30));
+    assert!(doc.layers()[0].canvas.has_wet_paint(), "it's wet");
+    assert_eq!(doc.undo_description(), Some("Paint"));
+    doc.undo();
+    assert!(!doc.layers()[0].canvas.has_wet_paint(), "stroke and settling are one undo step");
+}
+
+#[test]
+fn watercolor_granulates_into_the_paper_valleys() {
+    let rough = PaperSettings { kind: crate::PaperKind::Rough, depth: 1.0, ..PaperSettings::default() };
+    let mut doc = Document::with_surface(160, 80, Color::WHITE, rough);
+    let s = crate::WaterSettle { water: 0.2, edges: 0.0, granulation: 1.0, ..Default::default() };
+    wash(&mut doc, &watercolor_brush(BLUE, 25.0), (30.0, 40.0), (130.0, 40.0), s);
+    let (mut valleys, mut peaks) = (Vec::new(), Vec::new());
+    for y in 30..50 {
+        for x in 50..110 {
+            let a = doc.layers()[0].canvas.wet_pixels()[y * 160 + x][3];
+            match doc.surface().height_at(x, y) {
+                h if h < 0.35 => valleys.push(a),
+                h if h > 0.75 => peaks.push(a),
+                _ => {}
+            }
+        }
+    }
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+    assert!(!valleys.is_empty() && !peaks.is_empty());
+    assert!(mean(&valleys) > mean(&peaks) * 1.1, "valleys {} vs peaks {}", mean(&valleys), mean(&peaks));
+}
+
+#[test]
+fn watercolor_bleeds_into_wet_paint_but_not_dry() {
+    let s = crate::WaterSettle { water: 0.8, edges: 0.0, granulation: 0.0, ..Default::default() };
+    let red_beside_stroke = |dry_first: bool| {
+        let mut doc = Document::new(140, 80, Color::WHITE);
+        wash(&mut doc, &watercolor_brush(BLUE, 22.0), (20.0, 40.0), (120.0, 40.0), s);
+        if dry_first {
+            doc.dry_layer();
+        }
+        wash(&mut doc, &watercolor_brush(RED, 4.0), (40.0, 40.0), (100.0, 40.0), s);
+        let c = doc.composite_pixel(70, 52).unwrap();
+        c.r - c.b
+    };
+    let (wet, dry) = (red_beside_stroke(false), red_beside_stroke(true));
+    assert!(wet > dry + 0.05, "red bleeds through the wet blue wash ({wet}) but not into dried paint ({dry})");
+}
+
+#[test]
+fn watercolor_stays_inside_the_selection_and_is_deterministic() {
+    let s = crate::WaterSettle { water: 1.0, edges: 0.5, granulation: 0.5, ..Default::default() };
+    let paint = || {
+        let mut doc = Document::new(100, 60, Color::WHITE);
+        doc.select(&SelectShape::Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 30.0 }, SelectMode::Replace);
+        wash(&mut doc, &watercolor_brush(BLUE, 15.0), (10.0, 30.0), (90.0, 30.0), s);
+        doc
+    };
+    let doc = paint();
+    let wet = doc.layers()[0].canvas.wet_pixels();
+    assert!(wet[20 * 100 + 50][3] > 0.1, "painted inside");
+    assert!((31..60).all(|y| wet[y * 100 + 50][3] == 0.0), "nothing spreads out of the selection");
+    assert_eq!(wet, paint().layers()[0].canvas.wet_pixels(), "the same stroke settles the same way");
+}
+
+#[test]
+fn watercolor_glazes_over_dried_paint() {
+    let mut doc = Document::new(120, 80, Color::WHITE);
+    let s = crate::WaterSettle::default();
+    wash(&mut doc, &watercolor_brush(Color::rgb(0.98, 0.92, 0.25), 20.0), (10.0, 40.0), (110.0, 40.0), s);
+    doc.dry_layer();
+    wash(&mut doc, &watercolor_brush(Color::rgb(0.16, 0.2, 0.62), 8.0), (60.0, 5.0), (60.0, 75.0), s);
+    let glazed = doc.composite_pixel(60, 40).unwrap();
+    let on_paper = doc.composite_pixel(60, 8).unwrap();
+    // Blue laid like a film over yellow filters out the red: it turns green,
+    // where blue simply covering yellow would stay a grey-violet.
+    assert!(glazed.g > glazed.r + 0.03, "glaze leans green: {glazed:?}");
+    assert!(glazed.r < on_paper.r - 0.1, "and is darker than the blue alone: {glazed:?} vs {on_paper:?}");
+    // Dry layer keeps the look.
+    doc.dry_layer();
+    let dried = doc.composite_pixel(60, 40).unwrap();
+    assert!((dried.r - glazed.r).abs() < 1e-4 && (dried.g - glazed.g).abs() < 1e-4, "drying doesn't change it");
+}
+
+#[test]
+fn watercolor_preview_leaves_no_trace() {
+    let s = crate::WaterSettle::default();
+    let brush = watercolor_brush(BLUE, 10.0);
+    let paint = |preview: bool| {
+        let mut doc = Document::new(140, 80, Color::WHITE);
+        doc.begin_stroke();
+        let mut stroke = Stroke::begin(doc.active_canvas(), &brush, DabMode::Paint, 20.0, 40.0);
+        for x in [50.0, 80.0, 120.0] {
+            stroke.line_to(doc.active_canvas(), &brush, x, 40.0);
+            if preview {
+                let raw = doc.layers()[0].canvas.wet_pixels().to_vec();
+                let changed = doc.layers()[0].canvas.changed_region();
+                // A focused preview (around the pen) and a whole-stroke one.
+                for focus in [Some(Region::new(x as usize - 20, 20, x as usize, 60)), None] {
+                    let p = doc.preview_watercolor(s, focus).expect("a preview");
+                    assert_ne!(doc.layers()[0].canvas.wet_pixels(), raw.as_slice(), "the preview shows the settled look");
+                    doc.restore_watercolor_preview(p);
+                    assert_eq!(doc.layers()[0].canvas.wet_pixels(), raw.as_slice(), "restored exactly");
+                    assert_eq!(doc.layers()[0].canvas.changed_region(), changed, "previews don't grow the undo area");
+                }
+            }
+        }
+        stroke.finish(doc.active_canvas(), &brush);
+        doc.settle_watercolor(s);
+        doc.end_stroke();
+        doc.layers()[0].canvas.wet_pixels().to_vec()
+    };
+    assert_eq!(paint(true), paint(false), "previewing doesn't change the result");
+}
+
+/// Settles a clear-water stroke.
+const CLEAR: crate::WaterSettle = crate::WaterSettle { water: 0.5, edges: 0.5, granulation: 0.3, clear_water: true, scale: 1.0 };
+
+fn clear_water_brush(radius: f32) -> Brush {
+    Brush { loading: 0.0, paint_mode: PaintMode::Blend, ..watercolor_brush(Color::WHITE, radius) }
+}
+
+/// The paint's opacity across row `y` (wet over dry).
+fn row_alpha(doc: &Document, y: usize) -> Vec<f32> {
+    let w = doc.width();
+    (0..w).map(|x| doc.layers()[0].canvas.combined(y * w + x)[3]).collect()
+}
+
+#[test]
+fn clear_water_in_a_half_dry_wash_blooms() {
+    let s = crate::WaterSettle::default();
+    let mut doc = Document::new(200, 120, Color::WHITE);
+    wash(&mut doc, &watercolor_brush(BLUE, 40.0), (20.0, 60.0), (180.0, 60.0), s);
+    let before = row_alpha(&doc, 60);
+    doc.evaporate(0.75); // half-dry
+    assert!(doc.has_water());
+    wash(&mut doc, &clear_water_brush(8.0), (100.0, 59.0), (100.0, 61.0), CLEAR);
+    let after = row_alpha(&doc, 60);
+    assert!(after[100] < before[100] - 0.1, "a pale bloom where the water landed: {} vs {}", after[100], before[100]);
+    let rim = (60..140).map(|x| after[x] - before[x]).fold(f32::MIN, f32::max);
+    assert!(rim > 0.1, "pigment piles up in a darker rim: +{rim}");
+    assert!(after[30] == before[30] && after[170] == before[170], "far away, the wash is untouched");
+}
+
+#[test]
+fn clear_water_rewets_dried_paint_without_changing_it() {
+    let s = crate::WaterSettle::default();
+    let mut doc = Document::new(200, 120, Color::WHITE);
+    wash(&mut doc, &watercolor_brush(BLUE, 40.0), (20.0, 60.0), (180.0, 60.0), s);
+    doc.dry_layer();
+    assert!(!doc.has_water() && !doc.layers()[0].canvas.has_wet_paint(), "dried: no water, no wet paint");
+    let before = doc.composite_pixel(100, 60).unwrap();
+    wash(&mut doc, &clear_water_brush(10.0), (90.0, 60.0), (110.0, 60.0), CLEAR);
+    let after = doc.composite_pixel(100, 60).unwrap();
+    assert!((after.r - before.r).abs() < 0.03 && (after.b - before.b).abs() < 0.03, "the look stays: {before:?} -> {after:?}");
+    assert!(doc.layers()[0].canvas.wet_pixels()[60 * 200 + 100][3] > 0.05, "some of it is wet again");
+    assert!(doc.layers()[0].canvas.water()[60 * 200 + 100] > 0.5, "and the paper is wet");
+}
+
+#[test]
+fn lifting_takes_more_off_wet_paint_than_dried() {
+    let s = crate::WaterSettle::default();
+    let lifted = |dry_first: bool| {
+        let mut doc = Document::new(160, 80, Color::WHITE);
+        wash(&mut doc, &watercolor_brush(BLUE, 30.0), (20.0, 40.0), (140.0, 40.0), s);
+        if dry_first {
+            doc.dry_layer();
+        }
+        let before = doc.layers()[0].canvas.combined(40 * 160 + 80)[3];
+        let lift = Brush { lift: true, water: 0.25, opacity: 0.05, ..watercolor_brush(Color::WHITE, 10.0) };
+        doc.begin_stroke();
+        let mut stroke = Stroke::begin(doc.active_canvas(), &lift, DabMode::Erase, 70.0, 40.0);
+        stroke.line_to(doc.active_canvas(), &lift, 90.0, 40.0);
+        stroke.finish(doc.active_canvas(), &lift);
+        doc.end_stroke();
+        before - doc.layers()[0].canvas.combined(40 * 160 + 80)[3]
+    };
+    let (wet, dried) = (lifted(false), lifted(true));
+    assert!(dried > 0.02, "dried paint lifts a little: {dried}");
+    assert!(wet > dried * 1.3, "wet paint lifts more: {wet} vs {dried}");
+}
+
+#[test]
+fn watercolor_dries_over_time_without_changing_its_look() {
+    let s = crate::WaterSettle::default();
+    let mut doc = Document::new(160, 80, Color::WHITE);
+    wash(&mut doc, &watercolor_brush(BLUE, 20.0), (20.0, 40.0), (140.0, 40.0), s);
+    let look = doc.composite_pixel(80, 40).unwrap();
+    let water = doc.layers()[0].canvas.water()[40 * 160 + 80];
+    assert!(water > 0.9, "a fresh wash is soaked: {water}");
+    doc.evaporate(0.4);
+    assert!((doc.layers()[0].canvas.water()[40 * 160 + 80] - (water - 0.4)).abs() < 1e-5, "drying lowers the water");
+    assert!(doc.layers()[0].canvas.has_wet_paint());
+    doc.evaporate(1.0);
+    assert!(!doc.has_water() && !doc.layers()[0].canvas.has_wet_paint(), "dry paper: the paint dried too");
+    assert_eq!(doc.composite_pixel(80, 40), Some(look), "drying doesn't change the look");
+    assert_eq!(doc.undo_description(), Some("Paint"), "and isn't an undo step");
+    doc.undo();
+    assert!(!doc.layers()[0].canvas.has_wet_paint() && !doc.has_water(), "undo takes the stroke back");
+}
+
+#[test]
+fn watercolor_doesnt_bleed_into_wet_oil_paint() {
+    let s = crate::WaterSettle::default();
+    let mut doc = Document::new(160, 80, Color::WHITE);
+    // Wet oil paint: wet, but no water.
+    let oils = Brush { color: BLUE, radius: 20.0, wet_medium: true, loading: 1.0, ..Brush::default() };
+    doc.begin_stroke();
+    let mut stroke = Stroke::begin(doc.active_canvas(), &oils, DabMode::Paint, 20.0, 40.0);
+    stroke.line_to(doc.active_canvas(), &oils, 140.0, 40.0);
+    stroke.finish(doc.active_canvas(), &oils);
+    doc.end_stroke();
+    assert!(doc.layers()[0].canvas.has_wet_paint() && !doc.has_water());
+    let oil_spot = doc.composite_pixel(80, 52).unwrap();
+    wash(&mut doc, &watercolor_brush(RED, 4.0), (40.0, 40.0), (120.0, 40.0), crate::WaterSettle { water: 1.0, ..s });
+    assert_eq!(doc.composite_pixel(80, 52), Some(oil_spot), "no red bled into the oil paint");
+}
+
+#[test]
+fn water_is_undone_and_saved() {
+    let s = crate::WaterSettle::default();
+    let mut doc = Document::new(100, 60, Color::WHITE);
+    wash(&mut doc, &watercolor_brush(BLUE, 12.0), (20.0, 30.0), (80.0, 30.0), s);
+    let water = doc.layers()[0].canvas.water().to_vec();
+    assert!(water.iter().any(|&w| w > 0.9));
+    let mut bytes = Vec::new();
+    doc.save(std::io::Cursor::new(&mut bytes)).unwrap();
+    let loaded = Document::load(std::io::Cursor::new(&bytes)).unwrap();
+    assert_eq!(loaded.layers()[0].canvas.water(), water.as_slice(), "water saved and loaded");
+    doc.undo();
+    assert!(doc.layers()[0].canvas.water().iter().all(|&w| w == 0.0), "undo dries the paper again");
+    doc.redo();
+    assert_eq!(doc.layers()[0].canvas.water(), water.as_slice(), "redo brings the water back");
+}

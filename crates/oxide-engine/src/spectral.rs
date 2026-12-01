@@ -77,6 +77,26 @@ pub fn mix_srgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     linear_to_srgb(xyz_to_linear(to_xyz(&mixed)))
 }
 
+/// A transparent film of sRGB color `glaze` laid over sRGB color `under`,
+/// `strength` 0..=1 thick: light passes through the film, bounces off the
+/// paint underneath and back out, so the two reflectance spectra multiply
+/// (blue over yellow = green, as with real glazes). A thinner film filters
+/// less: its reflectance is raised to the power `strength`.
+pub fn glaze_srgb(under: [f32; 3], glaze: [f32; 3], strength: f32) -> [f32; 3] {
+    let s = strength.clamp(0.0, 1.0) as f64;
+    if s <= 0.0 {
+        return under;
+    }
+    let ru = reflectance(srgb_to_linear(under));
+    let rg = reflectance(srgb_to_linear(glaze));
+    let mut film = [0.0; SPECTRAL_SIZE];
+    for i in 0..SPECTRAL_SIZE {
+        // Beer–Lambert: a film half as strong lets through the square root.
+        film[i] = ru[i] * rg[i].max(EPSILON).powf(s);
+    }
+    linear_to_srgb(xyz_to_linear(to_xyz(&film)))
+}
+
 /// A color prepared for fast repeated pigment mixing: its K/S spectrum and
 /// luminance are computed once. Used when wet paint lands on wet paint, where
 /// the same brush color mixes with thousands of pixels.
