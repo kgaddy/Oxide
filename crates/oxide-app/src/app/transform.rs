@@ -285,10 +285,10 @@ impl OxideApp {
                 if ui.button("⟳ 90°").clicked() {
                     t.rotation = super::canvas_view::wrap_degrees(t.rotation + 90.0);
                 }
-                if ui.button("Flip ↔").clicked() {
+                if ui.button("Flip horizontal").clicked() {
                     t.sx = -t.sx;
                 }
-                if ui.button("Flip ↕").clicked() {
+                if ui.button("Flip vertical").clicked() {
                     t.sy = -t.sy;
                 }
             });

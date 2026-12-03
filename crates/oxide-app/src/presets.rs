@@ -108,6 +108,24 @@ impl PresetLibrary {
         Ok(())
     }
 
+    /// One of your saved presets (not a built-in) by name.
+    pub fn user_index(&self, name: &str) -> Option<usize> {
+        self.entries.iter().position(|e| e.file.is_some() && e.preset.name == name)
+    }
+
+    /// Overwrite one of your presets with `shape`, keeping its name, group
+    /// and file (built-ins can't be changed).
+    pub fn update(&mut self, ctx: &egui::Context, index: usize, shape: &BrushShape) -> Result<(), String> {
+        let entry = &self.entries[index];
+        let path = entry.file.clone().ok_or("Built-in brushes can't be changed: save it under a new name instead.")?;
+        let preset = BrushPreset::from_shape(&entry.preset.name, &entry.preset.group, shape);
+        let text = toml::to_string_pretty(&preset).map_err(|e| e.to_string())?;
+        fs::write(&path, text).map_err(|e| e.to_string())?;
+        let thumbnail = ctx.load_texture(format!("preset-{}", preset.name), thumbnail(&preset), egui::TextureOptions::LINEAR);
+        self.entries[index] = PresetEntry { preset, thumbnail, file: Some(path) };
+        Ok(())
+    }
+
     /// Delete one of your presets (built-ins can't be deleted).
     pub fn delete(&mut self, index: usize) {
         if let Some(path) = &self.entries[index].file {

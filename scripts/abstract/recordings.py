@@ -85,7 +85,7 @@ def _brush(size, hardness, spacing, grain, opacity, loading, oiliness, size_pres
             "size_pressure": size_pressure, "opacity_pressure": opacity_pressure,
             "roundness": 1.0, "angle": 0.0, "rotation": "none", "roughness": 0.0, "streaks": 0.0, "lift_off": 0.0,
             "taper": 0.0, "taper_ends": "both", "rough_ends": 0.0, "tip": "round", "jitter_angle": 0.0, "jitter_size": 0.0,
-            "scatter": 0.0, "bristles": 0, **shape}
+            "scatter": 0.0, "bristles": 0, "color_noise": False, **shape}
 
 
 # A recording only writes what changed from how oxide-run starts: oils, black paint, and each
@@ -114,6 +114,13 @@ def start_of(tool):
     if tool in START_MODES:
         cmds.append({"command": "set_paint_mode", "mode": START_MODES[tool]})
     return cmds
+
+
+def is_start_brush(c, tool):
+    """Is `c` the set_brush that puts `tool` back to how oxide-run starts it? (Recordings
+    converted before color noise existed have it without `color_noise`.)"""
+    start = {"command": "set_brush", **START_BRUSHES.get(tool, {})}
+    return c == start or c == {k: v for k, v in start.items() if k != "color_noise"}
 
 
 def with_start(cmds):
@@ -240,7 +247,7 @@ def with_brush(cmds, brush):
             out.append(f"# brush: {name}" if isinstance(c, str) and c.startswith("# brush:") else c)
             continue
         sizes[tool] = c.get("size", sizes.get(tool, 10))
-        if c == {"command": "set_brush", **START_BRUSHES.get(tool, {})}:
+        if is_start_brush(c, tool):
             out.append(c)
         out.append({"command": "set_brush", "preset": name, "size": sizes[tool],
                     **{k: c[k] for k in PAINT_SETTINGS if k in c}})

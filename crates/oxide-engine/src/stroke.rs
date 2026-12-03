@@ -69,6 +69,9 @@ pub struct Stroke {
     wet: Option<WetPaint>,
     /// Fixed per stroke: decides the bristle pattern and edge randomness.
     seed: u32,
+    /// The brush's color for this stroke: its own color, shifted once per
+    /// stroke when it has per-stroke color noise.
+    color: Color,
     dab_count: u32,
     /// How many dabs have been placed (painted or held back). A tap (one
     /// dab) paints at full strength; wet paint otherwise builds up dab by dab.
@@ -154,7 +157,13 @@ impl Stroke {
     /// Start a stroke from a pen (or mouse) point, optionally with a dirty tip.
     pub fn begin_at(canvas: &mut Canvas, brush: &Brush, mode: DabMode, point: StrokePoint, tip: Option<Color>) -> Self {
         let StrokePoint { x, y, .. } = point;
-        let loaded = Color { a: 1.0, ..brush.color };
+        let seed = hash2(x.to_bits(), y.to_bits());
+        // Per-stroke color noise: this stroke's paint, shifted from the brush's color.
+        let color = match brush.noise_in(crate::NoiseMode::Stroke) {
+            true => brush.color_noise.shift(brush.color, seed ^ NOISE_SALT),
+            false => brush.color,
+        };
+        let loaded = Color { a: 1.0, ..color };
         let wet = (mode == DabMode::Paint && brush.is_wet()).then_some(WetPaint {
             color: tip.map_or(loaded, |c| Color { a: 1.0, ..c }),
             loaded,
@@ -175,7 +184,8 @@ impl Stroke {
             last_point: point,
             since_last_dab: 0.0,
             wet,
-            seed: hash2(x.to_bits(), y.to_bits()),
+            seed,
+            color,
             dab_count: 0,
             placed: 0,
             dir: (cos, sin),
@@ -368,6 +378,7 @@ impl Stroke {
         // This dab's brush: turned (follow stroke / pen tilt / pen rotation)
         // and sized and faded by pen pressure.
         let mut adjusted = brush.clone();
+        adjusted.color = self.color;
         if brush.rotation == Rotation::FollowStroke && has_direction {
             adjusted.angle = brush.tip_angle(Some(dir));
         } else if let Some(angle) = pen_angle {
@@ -423,7 +434,7 @@ impl Stroke {
             // A firmer, more opaque touch presses further into the paper's tooth.
             let reach = (0.4 + 0.5 * brush.opacity.clamp(0.0, 1.0)) * (1.0 - 0.7 * lift_dryness);
             let style = DabStyle {
-                color: brush.color,
+                color: stamp_color(brush, brush.color, dab_seed),
                 opacity: brush.opacity * fade_opacity,
                 mode: self.mode,
                 wetness: Wetness::Dry,
@@ -529,11 +540,13 @@ impl Stroke {
         // Prepare the brush color for pigment mixing on the canvas (once per dab).
         // (Paint mode covers instead of mixing with the wet paint underneath.)
         let mixes_on_surface = brush.mixing == Mixing::Pigment && brush.paint_mode != PaintMode::Paint;
-        let pigment = mixes_on_surface.then(|| Pigment::from_srgb([wet.color.r, wet.color.g, wet.color.b]));
+        // Per-stamp color noise: this dab's paint is shifted (the brush itself isn't).
+        let color = stamp_color(brush, wet.color, dab_seed);
+        let pigment = mixes_on_surface.then(|| Pigment::from_srgb([color.r, color.g, color.b]));
         let band_pigments: Option<Vec<Pigment>> =
             (mixes_on_surface && !wet.bands.is_empty()).then(|| wet.bands.iter().map(|c| Pigment::from_srgb([c.r, c.g, c.b])).collect());
         let style = DabStyle {
-            color: wet.color,
+            color,
             opacity: brush.opacity * deposit * fade_opacity,
             mode: DabMode::Paint,
             // Oils leave wet paint; a smudge (no paint of its own) just moves paint.
@@ -567,6 +580,17 @@ impl Stroke {
             flow: Some(Flow { share: flow, firm: set_opacity * cover }),
         };
         canvas.dab_with(x, y, brush, &style);
+    }
+}
+
+/// Mixed into a stroke's or dab's seed for color noise, so it doesn't follow the other randomness.
+pub(super) const NOISE_SALT: u32 = 0xc01d_5eed;
+
+/// The paint a dab lays down: `color`, shifted for this dab if the brush has per-stamp color noise.
+fn stamp_color(brush: &Brush, color: Color, dab_seed: u32) -> Color {
+    match brush.noise_in(crate::NoiseMode::Stamp) {
+        true => brush.color_noise.shift(color, dab_seed ^ NOISE_SALT),
+        false => color,
     }
 }
 

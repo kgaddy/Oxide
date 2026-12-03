@@ -18,6 +18,7 @@ enum Tab {
     #[default]
     Stroke,
     Shape,
+    Color,
 }
 
 #[derive(Default)]
@@ -102,6 +103,7 @@ impl OxideApp {
     }
 
     fn brush_creator_contents(&mut self, ui: &mut egui::Ui) {
+        let multicolor = self.multicolor_active();
         // --- Live preview, painted with the current tool's medium ---
         let current = self.stroke_brush_preview();
         let creator = &mut self.brush_creator;
@@ -123,6 +125,7 @@ impl OxideApp {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut creator.tab, Tab::Stroke, "Stroke");
             ui.selectable_value(&mut creator.tab, Tab::Shape, "Shape & Grain");
+            ui.selectable_value(&mut creator.tab, Tab::Color, "Color");
         });
         ui.separator();
 
@@ -155,11 +158,11 @@ impl OxideApp {
                 ui.add(egui::Slider::new(&mut shape.lift_off, 0.0..=1.0).text("Lift-off"))
                     .on_hover_text("How much the end of a stroke thins, fades, and breaks up as the brush lifts off");
                 super::panels::taper_controls(ui, shape);
-                ui.add(egui::Slider::new(&mut shape.size_pressure, 0.0..=1.0).text("Size ← pressure"))
+                ui.add(egui::Slider::new(&mut shape.size_pressure, 0.0..=1.0).text("Size from pressure"))
                     .on_hover_text("How much pen pressure changes the size: 0 = none, 1 = light touch is very thin");
-                ui.add(egui::Slider::new(&mut shape.opacity_pressure, 0.0..=1.0).text("Opacity ← pressure"))
+                ui.add(egui::Slider::new(&mut shape.opacity_pressure, 0.0..=1.0).text("Opacity from pressure"))
                     .on_hover_text("How much pen pressure changes the opacity: 0 = none, 1 = light touch is very faint");
-                ui.weak("Stroke and pressure smoothing: Window → Pen settings.");
+                ui.weak("Stroke and pressure smoothing: Window > Pen settings.");
             }
             Tab::Shape => {
                 ui.horizontal(|ui| {
@@ -227,14 +230,43 @@ impl OxideApp {
                     ui.weak("With bristles, Hardness, Roughness and Bristle streaks don't apply: the hairs make the texture.");
                 }
             }
+            Tab::Color => {
+                super::panels::color_noise_controls(ui, shape, multicolor);
+                ui.weak("Saved with the brush. Add Color noise to the Quick section to keep it at hand while you paint.");
+            }
         }
         ui.weak("Opacity, loading and oiliness belong to the medium: see Properties.");
 
-        // --- Save as preset ---
+        // --- Your brush: save the changes back to it, or undo them ---
         ui.separator();
+        let i = self.tool.index();
+        let mine = self.brush_names[i].as_deref().and_then(|name| self.presets.user_index(name));
+        if let Some(index) = mine {
+            let name = self.presets.entries[index].preset.name.clone();
+            let changed = !self.presets.entries[index].preset.matches(&self.tool_states[i].shape);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Your brush \"{name}\""));
+                if changed {
+                    ui.weak("(changed)");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(changed, |ui| {
+                    if ui.button(format!("Save changes to \"{name}\"")).on_hover_text("Overwrite your brush with these settings").clicked() {
+                        creator.message =
+                            Some(self.presets.update(ui.ctx(), index, &self.tool_states[i].shape).map(|()| format!("Saved the changes to \"{name}\"")));
+                    }
+                    if ui.button("Revert").on_hover_text("Undo the changes: back to the brush as saved").clicked() {
+                        self.tool_states[i].shape = self.presets.entries[index].preset.apply_to(&self.tool_states[i].shape);
+                        creator.message = None;
+                    }
+                });
+            });
+            ui.weak("Or save it as a new brush:");
+        }
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut creator.name).hint_text("Brush name").desired_width(180.0));
-            if ui.button("Save as preset").clicked() {
+            if ui.button(if mine.is_some() { "Save as new" } else { "Save as preset" }).clicked() {
                 creator.message = Some(
                     self.presets
                         .save_in(ui.ctx(), &creator.name, &creator.group, &self.tool_states[self.tool.index()].shape)
@@ -246,7 +278,7 @@ impl OxideApp {
             ui.label("Group");
             ui.add(egui::TextEdit::singleline(&mut creator.group).hint_text(crate::presets::MY_BRUSHES).desired_width(130.0))
                 .on_hover_text("Which group in the Brushes panel. Type a new name to start a new group.");
-            egui::ComboBox::from_id_salt("preset-group").selected_text("▾").width(30.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("preset-group").selected_text(egui_phosphor::regular::CARET_DOWN).width(30.0).show_ui(ui, |ui| {
                 for group in self.presets.groups() {
                     if ui.selectable_label(creator.group == group, &group).clicked() {
                         creator.group = group;

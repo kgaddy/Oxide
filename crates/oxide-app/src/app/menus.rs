@@ -61,7 +61,7 @@ pub const OTHER_SHORTCUTS: &[(&str, &str)] = &[
     ("Tools", "B oils & acrylics · N ink · P pencil · M marker · U airbrush · E eraser · S smudge · K palette knife · L select · I picker"),
     ("Oils paint modes", "1 Paint · 2 Paint & Mix · 3 Paint & Blend · 4 Blend · 5 Erase"),
     ("Blend / Erase", "V Blend · A Erase (tap = switch, hold = only while held)"),
-    ("Brush size", "[ smaller · ] bigger · ⌘-drag on the canvas: size (←→) and loading (↑↓)"),
+    ("Brush size", "[ smaller · ] bigger · ⌘-drag on the canvas: drag sideways for size, up and down for loading"),
     ("View", "R-drag rotate · Shift+F flip · G greyscale · 0 = 100% · . = fit"),
     ("Pan and zoom", "Space+drag or middle-drag to pan · pinch or ⌘+scroll to zoom"),
     ("Layers", "/ lock transparency"),

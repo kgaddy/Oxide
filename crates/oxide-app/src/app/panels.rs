@@ -480,6 +480,7 @@ impl OxideApp {
 
     fn presets_section(&mut self, ui: &mut egui::Ui) {
         let mut apply = None;
+        let mut edit = None;
         let mut delete = None;
         let mut move_to: Option<(usize, String)> = None;
         let mut ask_new_group: Option<usize> = None;
@@ -527,6 +528,9 @@ impl OxideApp {
                         // Your own presets: move to another group, or delete.
                         if entry.file.is_some() {
                             response.context_menu(|ui| {
+                                if ui.button("Edit…").on_hover_text("Pick this brush and open it in the Brush Creator").clicked() {
+                                    edit = Some(i);
+                                }
                                 ui.menu_button("Move to group", |ui| {
                                     for other in groups.iter().filter(|g| *g != group) {
                                         if ui.button(other).clicked() {
@@ -556,6 +560,10 @@ impl OxideApp {
         }
         if let Some((i, group)) = move_to {
             self.presets.set_group(i, &group);
+        }
+        if let Some(i) = edit {
+            apply = Some(i);
+            self.brush_creator.open = true;
         }
         if let Some(i) = apply {
             if self.tool == Tool::Picker {
@@ -643,7 +651,7 @@ impl OxideApp {
         let mut reset = false;
         let mut flip = false;
         ui.horizontal(|ui| {
-            if ui.button("⟲").on_hover_text("Rotate view left 15° (⌘⌥←)").clicked() {
+            if ui.button("⟲").on_hover_text("Rotate view left 15° (⌘⌥ left arrow)").clicked() {
                 rotate_by = -15.0;
             }
             if ui
@@ -653,7 +661,7 @@ impl OxideApp {
             {
                 rotate_by = rotation - self.view.rotation;
             }
-            if ui.button("⟳").on_hover_text("Rotate view right 15° (⌘⌥→)").clicked() {
+            if ui.button("⟳").on_hover_text("Rotate view right 15° (⌘⌥ right arrow)").clicked() {
                 rotate_by = 15.0;
             }
         });
@@ -1021,6 +1029,111 @@ pub(super) fn taper_controls(ui: &mut egui::Ui, shape: &mut crate::tools::BrushS
         if shape.taper > 0.0 || shape.rough_ends > 0.0 {
             taper_ends_controls(ui, shape, false);
         }
+    });
+}
+
+/// Color noise: on/off, how often it draws a new color (per stroke, bristle
+/// or stamp) and the hue / saturation / lightness strengths. Everything is
+/// greyed out with a MultiColored brush, and a mode that doesn't fit this
+/// brush (per bristle on a stamped tip, per stamp on bristles) is greyed out.
+pub(super) fn color_noise_controls(ui: &mut egui::Ui, shape: &mut crate::tools::BrushShape, multicolor: bool) {
+    use oxide_engine::NoiseMode;
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        if multicolor {
+            ui.disable();
+        }
+        let bristles = shape.bristles.is_some();
+        let mut turn_on_bristles = false;
+        let noise = &mut shape.color_noise;
+        ui.checkbox(&mut noise.enabled, "Color noise")
+            .on_hover_text("The brush shifts its color a little as you paint, lighter and darker, warmer and cooler, so strokes aren't flat color")
+            .on_disabled_hover_text("Off with a MultiColored brush: its colors are already chosen");
+        ui.add_enabled_ui(noise.enabled, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for mode in NoiseMode::ALL {
+                    let tip = match mode {
+                        NoiseMode::Stroke => "Each stroke gets one new color (any brush). Overlapping strokes give form without shading.",
+                        NoiseMode::Bristle => "Each hair gets its own shade, in a new order every stroke: streaky, lively paint. Keep it low for realism.",
+                        NoiseMode::Stamp => "Each dab gets its own shade: texture inside the stroke (leaves, rocks). Best with a texture tip and wide spacing.",
+                    };
+                    let why = match mode {
+                        NoiseMode::Bristle => "Only for bristle brushes (Shape & Grain tab: Bristle brush)",
+                        _ => "Only for stamped tips, not bristle brushes",
+                    };
+                    ui.add_enabled_ui(mode.fits(bristles), |ui| {
+                        ui.radio_value(&mut noise.mode, mode, mode.label()).on_hover_text(tip).on_disabled_hover_text(why);
+                    });
+                }
+            });
+            if !bristles {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Per bristle needs a bristle brush:");
+                    if ui
+                        .button("Turn on bristles")
+                        .on_hover_text("Makes this a bristle brush (same as Bristle brush on the Shape & Grain tab) and picks Per bristle")
+                        .clicked()
+                    {
+                        turn_on_bristles = true;
+                    }
+                });
+            }
+            if !noise.mode.fits(bristles) {
+                ui.weak(format!("{} does nothing with this brush: pick another mode.", noise.mode.label()));
+            }
+            noise_row(
+                ui,
+                (&mut noise.hue, &mut noise.hue_dir),
+                "Hue",
+                ["Both ways", "Forward", "Back"],
+                "How far the hue may turn round the color wheel (1 = up to half a turn)",
+                "Forward: red to yellow to green to blue to purple. Back: the other way round",
+            );
+            noise_row(
+                ui,
+                (&mut noise.saturation, &mut noise.saturation_dir),
+                "Saturation",
+                ["Both ways", "Richer", "Duller"],
+                "How far saturation may wander (a range of randomness, not a boost). A color that is already as saturated as the screen shows can't get richer",
+                "Only duller, only richer, or both",
+            );
+            noise_row(
+                ui,
+                (&mut noise.lightness, &mut noise.lightness_dir),
+                "Lightness",
+                ["Both ways", "Lighter", "Darker"],
+                "How far lightness may wander",
+                "Only lighter, only darker, or both",
+            );
+        });
+        if turn_on_bristles {
+            shape.bristles = Some(oxide_engine::Bristles::default());
+            shape.color_noise.mode = NoiseMode::Bristle;
+        }
+    });
+}
+
+/// One color noise slider with its direction picker (Both ways / up / down,
+/// with `labels` naming them for this part of the color).
+fn noise_row(ui: &mut egui::Ui, (amount, dir): (&mut f32, &mut oxide_engine::NoiseDir), name: &str, labels: [&str; 3], tip: &str, dir_tip: &str) {
+    use oxide_engine::NoiseDir;
+    let label = |d: NoiseDir| match d {
+        NoiseDir::Both => labels[0],
+        NoiseDir::Up => labels[1],
+        NoiseDir::Down => labels[2],
+    };
+    ui.horizontal(|ui| {
+        ui.add(egui::Slider::new(amount, 0.0..=1.0).text(name)).on_hover_text(tip);
+        egui::ComboBox::from_id_salt(("noise_dir", name))
+            .width(80.0)
+            .selected_text(label(*dir))
+            .show_ui(ui, |ui| {
+                for d in NoiseDir::ALL {
+                    ui.selectable_value(dir, d, label(d));
+                }
+            })
+            .response
+            .on_hover_text(dir_tip);
     });
 }
 

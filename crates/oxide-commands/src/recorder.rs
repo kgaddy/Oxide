@@ -401,7 +401,7 @@ impl Recorder {
                 if matches!(hand.state.shape.rotation, Rotation::PenTilt | Rotation::PenRotation) && was.shape.rotation != hand.state.shape.rotation {
                     self.comment("(the brush turns with the pen here; the script follows the stroke instead)");
                 }
-                self.push(Command::SetBrush(args));
+                self.push(Command::SetBrush(Box::new(args)));
             }
             for mode in mode_args(self.tool, &was, hand.state) {
                 self.push(Command::SetPaintMode(SetPaintModeArgs { mode: mode.into() }));
@@ -539,6 +539,14 @@ fn brush_args(was: &ToolState, now: &ToolState) -> Option<SetBrushArgs> {
         jitter_angle: f(o.jitter_angle, n.jitter_angle),
         jitter_size: f(o.jitter_size, n.jitter_size),
         scatter: f(o.scatter, n.scatter),
+        color_noise: (o.color_noise.enabled != n.color_noise.enabled).then_some(n.color_noise.enabled),
+        color_noise_mode: (o.color_noise.mode != n.color_noise.mode).then(|| n.color_noise.mode.key().into()),
+        color_noise_hue: f(o.color_noise.hue, n.color_noise.hue),
+        color_noise_saturation: f(o.color_noise.saturation, n.color_noise.saturation),
+        color_noise_lightness: f(o.color_noise.lightness, n.color_noise.lightness),
+        color_noise_hue_dir: (o.color_noise.hue_dir != n.color_noise.hue_dir).then(|| n.color_noise.hue_dir.key().into()),
+        color_noise_saturation_dir: (o.color_noise.saturation_dir != n.color_noise.saturation_dir).then(|| n.color_noise.saturation_dir.key().into()),
+        color_noise_lightness_dir: (o.color_noise.lightness_dir != n.color_noise.lightness_dir).then(|| n.color_noise.lightness_dir.key().into()),
         size_pressure: f(o.size_pressure, n.size_pressure),
         opacity_pressure: f(o.opacity_pressure, n.opacity_pressure),
         ..SetBrushArgs::default()
@@ -664,7 +672,15 @@ mod tests {
 
     #[test]
     fn lines_read_like_the_python_scripts() {
-        let line = command_line(&Command::SetBrush(SetBrushArgs { size: Some(40.0), loading: Some(0.35), ..Default::default() }));
+        let mut was = Tool::Pencil.default_state();
+        let mut now = was;
+        now.shape.color_noise = oxide_engine::ColorNoise { enabled: true, mode: oxide_engine::NoiseMode::Stamp, hue: 0.25, ..Default::default() };
+        let line = command_line(&Command::SetBrush(Box::new(brush_args(&was, &now).unwrap())));
+        assert_eq!(line, r#"{"command": "set_brush", "color_noise": true, "color_noise_hue": 0.25, "color_noise_mode": "stamp"}"#);
+        was = now;
+        assert!(brush_args(&was, &now).is_none());
+
+        let line = command_line(&Command::SetBrush(Box::new(SetBrushArgs { size: Some(40.0), loading: Some(0.35), ..Default::default() })));
         assert_eq!(line, r#"{"command": "set_brush", "loading": 0.35, "size": 40.0}"#);
     }
 

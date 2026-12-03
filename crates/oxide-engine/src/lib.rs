@@ -6,6 +6,7 @@
 mod blend;
 mod brush;
 mod canvas;
+mod color_noise;
 mod document;
 mod file;
 mod history;
@@ -26,6 +27,7 @@ pub mod watercolor;
 pub use blend::{BlendMode, blend};
 pub use brush::{Bristles, Brush, PaintMode, Rotation, TaperEnds};
 pub use canvas::{Buffers, Canvas, Color, DabMode, DabStyle, Flow, MAX_RELIEF, ReliefDab, Wetness};
+pub use color_noise::{ColorNoise, NoiseDir, NoiseMode};
 pub use document::{Clip, DEFAULT_DPI, Document, FillOptions, Layer, LayerGroup, LayerMask, MAX_FILL_GROW, WaterPreview};
 pub use file::FileError;
 pub use paint::{Mixing, mix_paint};

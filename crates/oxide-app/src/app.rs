@@ -1149,7 +1149,7 @@ impl OxideApp {
             if pen.in_proximity {
                 ui.separator();
                 let pressure = apply_curve(pen.pressure, self.app_settings.pressure_curve);
-                ui.weak(format!("Pen {:.0}%", pressure * 100.0)).on_hover_text("Pen pressure after the pressure curve (Window → Pen settings)");
+                ui.weak(format!("Pen {:.0}%", pressure * 100.0)).on_hover_text("Pen pressure after the pressure curve (Window > Pen settings)");
             }
             if self.view.rotation != 0.0 || self.view.flip || self.texture.greyscale() {
                 ui.separator();

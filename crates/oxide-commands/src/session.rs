@@ -126,7 +126,7 @@ impl Session {
                 Ok(Output::Text(format!("Tool: {}", self.tool.label())))
             }
             Command::SetPaintMode(a) => self.set_paint_mode(&a.mode),
-            Command::SetBrush(a) => self.set_brush(a),
+            Command::SetBrush(a) => self.set_brush(*a),
             Command::Stroke(a) => self.stroke(a),
             Command::Hatch(a) => self.hatch(a),
             Command::LetDry(a) => {
@@ -527,6 +527,19 @@ impl Session {
                 })
             })
             .transpose()?;
+        let noise_mode = a
+            .color_noise_mode
+            .as_deref()
+            .map(|m| oxide_engine::NoiseMode::from_key(m).ok_or_else(|| format!("color_noise_mode must be \"stroke\", \"bristle\" or \"stamp\", not \"{m}\".")))
+            .transpose()?;
+        let dir = |v: &Option<String>, name: &str, up: &str, down: &str| {
+            v.as_deref()
+                .map(|d| oxide_engine::NoiseDir::from_key(d).ok_or_else(|| format!("{name} must be \"both\", \"{up}\" or \"{down}\", not \"{d}\".")))
+                .transpose()
+        };
+        let hue_dir = dir(&a.color_noise_hue_dir, "color_noise_hue_dir", "forward", "back")?;
+        let saturation_dir = dir(&a.color_noise_saturation_dir, "color_noise_saturation_dir", "richer", "duller")?;
+        let lightness_dir = dir(&a.color_noise_lightness_dir, "color_noise_lightness_dir", "lighter", "darker")?;
         let preset = a.preset.as_deref().map(|name| presets::find(name).ok_or_else(|| format!("No brush named \"{name}\" (see list_brushes)."))).transpose()?;
         let s = self.state_mut();
         let unit = |v: f32| v.clamp(0.0, 1.0);
@@ -548,6 +561,31 @@ impl Session {
         }
         if let Some(v) = a.scatter {
             s.shape.scatter = unit(v)
+        }
+        let noise = &mut s.shape.color_noise;
+        if let Some(v) = a.color_noise {
+            noise.enabled = v
+        }
+        if let Some(m) = noise_mode {
+            noise.mode = m
+        }
+        if let Some(v) = a.color_noise_hue {
+            noise.hue = unit(v)
+        }
+        if let Some(v) = a.color_noise_saturation {
+            noise.saturation = unit(v)
+        }
+        if let Some(v) = a.color_noise_lightness {
+            noise.lightness = unit(v)
+        }
+        if let Some(d) = hue_dir {
+            noise.hue_dir = d
+        }
+        if let Some(d) = saturation_dir {
+            noise.saturation_dir = d
+        }
+        if let Some(d) = lightness_dir {
+            noise.lightness_dir = d
         }
         if let Some(v) = a.size {
             s.shape.radius = v.clamp(0.5, 200.0)
@@ -1030,6 +1068,7 @@ impl Session {
             "paint_mode": if s.erase { "Erase".to_string() } else { format!("{:?}", s.paint_mode) },
             "roughness": s.shape.roughness, "streaks": s.shape.streaks, "lift_off": s.shape.lift_off, "taper": s.shape.taper, "taper_ends": format!("{:?}", s.shape.taper_ends).to_lowercase(), "rough_ends": s.shape.rough_ends, "grain": s.shape.grain,
             "spacing": s.shape.spacing, "tip": s.shape.tip.key(), "jitter_angle": s.shape.jitter_angle, "jitter_size": s.shape.jitter_size, "scatter": s.shape.scatter,
+            "color_noise": noise_json(&s.shape.color_noise),
             "bristles": s.shape.bristles.map(|b| json!({"count": b.count, "thickness": b.thickness, "spread": b.spread, "stiffness": b.stiffness})),
         })
     }
@@ -1047,8 +1086,44 @@ fn preset_json(p: &BrushPreset, saved: bool) -> Value {
         "roughness": p.roughness, "streaks": p.streaks, "lift_off": p.lift_off,
         "taper": p.taper, "taper_ends": format!("{:?}", p.taper_ends).to_lowercase(), "rough_ends": p.rough_ends,
         "tip": p.tip.key(), "jitter_angle": p.jitter_angle, "jitter_size": p.jitter_size, "scatter": p.scatter,
+        "color_noise": noise_json(&p.color_noise),
         "bristles": p.bristles.map(|b| json!({"count": b.count, "thickness": b.thickness, "spread": b.spread, "stiffness": b.stiffness})),
     })
+}
+
+/// Color noise for `info` and `list_brushes` (null when off), named like set_brush's settings.
+fn noise_json(n: &oxide_engine::ColorNoise) -> Value {
+    match n.enabled {
+        true => json!({
+            "mode": n.mode.key(), "hue": n.hue, "saturation": n.saturation, "lightness": n.lightness,
+            "hue_dir": hue_dir_name(n.hue_dir), "saturation_dir": sat_dir_name(n.saturation_dir), "lightness_dir": light_dir_name(n.lightness_dir),
+        }),
+        false => Value::Null,
+    }
+}
+
+fn hue_dir_name(d: oxide_engine::NoiseDir) -> &'static str {
+    match d {
+        oxide_engine::NoiseDir::Both => "both",
+        oxide_engine::NoiseDir::Up => "forward",
+        oxide_engine::NoiseDir::Down => "back",
+    }
+}
+
+fn sat_dir_name(d: oxide_engine::NoiseDir) -> &'static str {
+    match d {
+        oxide_engine::NoiseDir::Both => "both",
+        oxide_engine::NoiseDir::Up => "richer",
+        oxide_engine::NoiseDir::Down => "duller",
+    }
+}
+
+fn light_dir_name(d: oxide_engine::NoiseDir) -> &'static str {
+    match d {
+        oxide_engine::NoiseDir::Both => "both",
+        oxide_engine::NoiseDir::Up => "lighter",
+        oxide_engine::NoiseDir::Down => "darker",
+    }
 }
 
 fn color_from(hex: Option<&str>, pigment: Option<&str>) -> Result<Color, String> {
@@ -1135,6 +1210,7 @@ pub const DESCRIBE: &str = "Oxide is a natural-media painting app (oils & acryli
 - Texture tips (set_brush tip: sponge / chalk / splatter / dry_brush / rag / speckle, with spacing 0.25–0.7, jitter_angle ~1 and some jitter_size / scatter so the stamps don't fill in or repeat; round = back to normal). Good for foliage, texture, broken color.
 - Palette knife (set_tool knife): spreads thick, flat-topped paint with crisp edges and pushes wet paint into ridges; set_paint_mode scrape = an empty knife that scrapes wet paint off (dried paint stays). Long straight strokes work best.
 - Bristle brushes (set_brush bristles: 60, plus bristle_thickness / bristle_spread / bristle_stiffness): the tip is real hairs, each carrying, picking up and running out of paint on its own; the most realistic oil strokes. Light pressure = only the middle hairs touch; bristles: 0 = back to a stamped tip.
+- Color noise (set_brush color_noise: true, color_noise_mode, color_noise_hue / _saturation / _lightness 0–1): the brush shifts its color a little, both ways around the picked color, so strokes aren't flat. Each can go one way only: color_noise_hue_dir both / forward / back, color_noise_saturation_dir both / richer / duller, color_noise_lightness_dir both / lighter / darker (e.g. darker only for shadowy foliage). Modes: stroke (each stroke one new color, any brush: overlapping grass blades or leaves get form without shading), bristle (each hair its own shade, new order each stroke: streaky, lively oil paint; bristle brushes; keep it low, ~0.1–0.2), stamp (each dab its own shade: texture inside the stroke; stamped tips, best with a texture tip, wide spacing and scatter). Off with a MultiColored brush. The same stroke always gets the same colors.
 - MultiColored brush (set_multicolor colors: [\"#C8553D\", \"Ultramarine Blue\"]): 2–6 colors loaded side by side across the brush; strokes start striped and the colors blend toward their average as you paint. Best with a flat brush following the stroke. Empty list = one color again.
 - Engraving / pen-and-ink hatching: set_tool hatch (crisp lines that taper to a point at both ends), then hatch with rail_a and rail_b (two guide curves, e.g. a leaf's midrib and edge): evenly spaced lines fill between them, direction across (rail to rail) or along (beside the rails, like down a stem; along can take an edge, a third curve across the gap that the lines start on, like the round edge of a form); spacing in px, fade thins each line from start to end (across: toward rail B; along: toward the rails' last points), wobble makes them hand-made, slant leans them toward the tip, bend curves them, break_up 0–1 breaks them into dashes then dots as they thin (light on a form), vary 0–1 makes line widths uneven (thicker and thinner, swelling along each line). Any brush can taper its strokes with set_brush taper 0–1 (taper_ends both / start / end: which end comes to a point; for hatch lines the end is rail B, or the rails' last points along); rough_ends 0–1 breaks the ends up into dry, streaky bristle marks, over the taper or a few brush widths without one (taper_ends picks the ends too; oils start at 0.6). Build tone with denser spacing or a second, crossing hatch.
 - Pressure (0–1) per point changes size/opacity/mixing like a pen. Use 3-value points [x, y, pressure] for tapered or expressive strokes; `smooth: true` draws a curve through sparse points.
@@ -1161,6 +1237,41 @@ mod tests {
     fn run(s: &mut Session, json: &str) -> Output {
         let command: Command = serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"));
         s.execute(command).unwrap_or_else(|e| panic!("{json}: {e}"))
+    }
+
+    #[test]
+    fn color_noise_command() {
+        let mut s = Session::new(Document::new(300, 60, Color::WHITE));
+        run(&mut s, r##"{"command": "set_tool", "tool": "marker"}"##);
+        run(&mut s, r##"{"command": "set_color", "hex": "#4F7F33"}"##);
+        let Output::Json(b) = run(
+            &mut s,
+            r##"{"command": "set_brush", "size": 6, "spacing": 0.8, "opacity": 1, "color_noise": true, "color_noise_mode": "stamp", "color_noise_lightness": 0.8}"##,
+        ) else {
+            panic!()
+        };
+        assert_eq!(b["color_noise"]["mode"], "stamp");
+        assert_eq!(b["color_noise"]["lightness"].as_f64(), Some(0.8f32 as f64));
+        run(&mut s, r##"{"command": "stroke", "points": [[10, 30], [290, 30]]}"##);
+        let picks: std::collections::HashSet<String> = (20..280)
+            .step_by(10)
+            .map(|x| match run(&mut s, &format!(r#"{{"command": "pick_color", "x": {x}, "y": 30}}"#)) {
+                Output::Text(t) => t,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(picks.len() > 3, "the dabs vary in color: {picks:?}");
+        assert!(s.execute(serde_json::from_str(r##"{"command": "set_brush", "color_noise_mode": "dab"}"##).unwrap()).is_err());
+        let Output::Json(b) = run(&mut s, r##"{"command": "set_brush", "color_noise_lightness_dir": "darker", "color_noise_saturation_dir": "richer"}"##)
+        else {
+            panic!()
+        };
+        assert_eq!(b["color_noise"]["lightness_dir"], "darker");
+        assert_eq!(b["color_noise"]["saturation_dir"], "richer");
+        assert_eq!(b["color_noise"]["hue_dir"], "both");
+        assert!(s.execute(serde_json::from_str(r##"{"command": "set_brush", "color_noise_hue_dir": "up-ish"}"##).unwrap()).is_err());
+        let Output::Json(b) = run(&mut s, r##"{"command": "set_brush", "color_noise": false}"##) else { panic!() };
+        assert!(b["color_noise"].is_null(), "off shows as null");
     }
 
     #[test]

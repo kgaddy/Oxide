@@ -380,7 +380,7 @@ fn plain_text(line: &str) -> String {
 /// links (or online ones, for pages that aren't bundled), links to other
 /// wiki pages by file name likewise, and bundled images become file paths.
 fn rewrite(src: &str, keys: &HashMap<String, String>, image: &dyn Fn(&str) -> Option<PathBuf>) -> String {
-    let src = html_pictures(&tables_to_lists(src));
+    let src = html_pictures(&tables_to_lists(&plain_arrows(src)));
     // Wiki links.
     let mut text = String::with_capacity(src.len());
     let mut rest = src.as_str();
@@ -428,6 +428,13 @@ fn rewrite(src: &str, keys: &HashMap<String, String>, image: &dyn Fn(&str) -> Op
     }
     out.push_str(rest);
     out
+}
+
+/// The UI font has no arrow characters (they'd show as empty boxes), so the
+/// wiki's arrows become plain text: "Brushes panel → Brush creator" reads
+/// "Brushes panel > Brush creator".
+fn plain_arrows(src: &str) -> String {
+    src.replace('→', ">").replace('←', "<").replace('↔', "<->").replace('↕', "up/down").replace('↑', "up").replace('↓', "down")
 }
 
 /// The text between `open` and `close` in `s`, and what follows `close`.
@@ -565,6 +572,11 @@ mod tests {
     fn images_point_at_bundled_files_or_say_they_are_online() {
         let b = book(&[("Home", "![a](Attachments/here.png) ![b](Attachments/gone.png) `f(x)` [c](https://e.com)")]);
         assert_eq!(b.pages["Home"].markdown, format!("![a](<file:///help/Attachments/here.png>) *[picture: b]({ONLINE})* `f(x)` [c](https://e.com)"));
+    }
+
+    #[test]
+    fn arrows_become_plain_text() {
+        assert_eq!(plain_arrows("Brushes panel → Brush creator…; Size ← pressure"), "Brushes panel > Brush creator…; Size < pressure");
     }
 
     #[test]

@@ -40,6 +40,10 @@ impl OxideApp {
             QuickItem::Size => size_slider(ui, &mut self.tool_states[i]),
             QuickItem::Opacity => opacity_slider(ui, tool, &mut self.tool_states[i]),
             QuickItem::Taper => taper_controls(ui, &mut self.tool_states[i].shape),
+            QuickItem::ColorNoise => {
+                let multicolor = self.multicolor_active();
+                super::panels::color_noise_controls(ui, &mut self.tool_states[i].shape, multicolor);
+            }
             QuickItem::PaintMode => self.paint_mode_buttons(ui),
             QuickItem::Loading => loading_slider(ui, &mut self.tool_states[i]),
             QuickItem::Oiliness => oiliness_slider(ui, &mut self.tool_states[i]),

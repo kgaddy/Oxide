@@ -23,7 +23,7 @@ pub enum Command {
     SetMulticolor(SetMulticolorArgs),
     SetTool(SetToolArgs),
     SetPaintMode(SetPaintModeArgs),
-    SetBrush(SetBrushArgs),
+    SetBrush(Box<SetBrushArgs>),
     Stroke(StrokeArgs),
     Hatch(HatchArgs),
     PickColor(PickColorArgs),
@@ -197,6 +197,26 @@ pub struct SetBrushArgs {
     pub jitter_size: Option<f32>,
     /// Throw dabs off the stroke's path, 0–1 (up to one radius).
     pub scatter: Option<f32>,
+    /// Color noise on/off: the brush shifts its color a little as it paints, so strokes
+    /// aren't flat color (lively paint, foliage, grass, rocks). Off with a MultiColored brush.
+    pub color_noise: Option<bool>,
+    /// How often color noise draws a new color: "stroke" (one color per stroke, any brush;
+    /// default), "bristle" (each hair its own shade: streaky paint; bristle brushes only)
+    /// or "stamp" (each dab its own shade: texture inside the stroke; stamped tips only).
+    pub color_noise_mode: Option<String>,
+    /// Color noise: hue shift 0–1, either way (1 = up to half a turn of the color wheel; 0.1–0.3 is natural).
+    pub color_noise_hue: Option<f32>,
+    /// Color noise: saturation shift 0–1, either way (duller and more colorful).
+    pub color_noise_saturation: Option<f32>,
+    /// Color noise: lightness shift 0–1, lighter and darker (0.3–0.6 gives form and texture).
+    pub color_noise_lightness: Option<f32>,
+    /// Color noise: which way the hue may turn: "both" (default), "forward" (red → yellow →
+    /// green → blue → purple) or "back" (the other way round the wheel).
+    pub color_noise_hue_dir: Option<String>,
+    /// Color noise: which way saturation may move: "both" (default), "richer" or "duller".
+    pub color_noise_saturation_dir: Option<String>,
+    /// Color noise: which way lightness may move: "both" (default), "lighter" or "darker".
+    pub color_noise_lightness_dir: Option<String>,
     /// Bristle brush: number of hairs (4–300), e.g. 60. 0 = back to a stamped tip.
     /// Each hair carries its own paint, lags a little, runs dry on its own and
     /// leaves its own ridge: the most realistic oil strokes.

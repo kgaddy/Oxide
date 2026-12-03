@@ -121,7 +121,7 @@ impl OxideServer {
 
     #[tool(description = "Change brush settings (a named preset from list_brushes, size, opacity, loading, oiliness, shape, texture, pressure response).")]
     async fn set_brush(&self, Parameters(a): Parameters<SetBrushArgs>) -> Result<CallToolResult, McpError> {
-        run(&self.session, Command::SetBrush(a))
+        run(&self.session, Command::SetBrush(Box::new(a)))
     }
 
     #[tool(description = "Paint one stroke through the given points with the current tool, color, and brush. Points are [x, y] or [x, y, pressure].")]

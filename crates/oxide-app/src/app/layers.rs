@@ -47,7 +47,7 @@ impl OxideApp {
         let mut depth = settings.impasto_depth * 10.0;
         if ui
             .add(egui::Slider::new(&mut depth, 0.0..=10.0).max_decimals(1).text("Impasto depth"))
-            .on_hover_text("How strongly thick paint is lit: its ridges and brush marks. 0 = paint looks flat. (Brush thickness: Properties → Thickness.)")
+            .on_hover_text("How strongly thick paint is lit: its ridges and brush marks. 0 = paint looks flat. (Brush thickness: Properties, Thickness.)")
             .changed()
         {
             settings.impasto_depth = depth / 10.0;
@@ -117,7 +117,7 @@ impl OxideApp {
                         if eye_button(ui, group.visible).on_hover_text("Show/hide the group").clicked() {
                             toggle_group_visible = Some((group.id, !group.visible));
                         }
-                        let arrow = if group.open { "▾" } else { "▸" };
+                        let arrow = if group.open { egui_phosphor::regular::CARET_DOWN } else { egui_phosphor::regular::CARET_RIGHT };
                         if ui.add(egui::Button::new(arrow).frame(false)).on_hover_text("Open/close the group").clicked() {
                             toggle_group_open = Some((group.id, !group.open));
                         }

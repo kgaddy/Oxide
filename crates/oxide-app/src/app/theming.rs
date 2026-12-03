@@ -99,7 +99,7 @@ impl OxideApp {
                 if let Err(e) = std::process::Command::new("open").arg(&dir).spawn() {
                     self.error(format!("Couldn't open {}: {e}", dir.display()));
                 } else {
-                    self.info("Edit or add .toml themes here; choose them in View → Theme");
+                    self.info("Edit or add .toml themes here; choose them in View > Theme");
                 }
             }
             Err(e) => self.error(format!("Couldn't make the themes folder: {e}")),

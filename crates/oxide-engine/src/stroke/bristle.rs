@@ -93,6 +93,15 @@ impl Stroke {
         let loaded = self.wet.as_ref().map_or(brush.color, |w| w.loaded);
         if self.bristles.is_empty() {
             self.bristles = make_bristles(set, Color { a: 1.0, ..start_color }, Color { a: 1.0, ..loaded }, &brush.colors);
+            // Per-bristle color noise: each hair gets its own shade, in a new
+            // order every stroke (the hairs are the same, the stroke seed isn't).
+            if brush.noise_in(crate::NoiseMode::Bristle) {
+                for (i, b) in self.bristles.iter_mut().enumerate() {
+                    let seed = hash2(self.seed ^ super::NOISE_SALT, i as u32);
+                    b.loaded = brush.color_noise.shift(b.loaded, seed);
+                    b.color = brush.color_noise.shift(b.color, seed);
+                }
+            }
         }
         let multicolor = brush.is_multicolor().then(|| crate::multicolor::average(&brush.colors, brush.mixing));
         let p = pressure.clamp(0.0, 1.0);

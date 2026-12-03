@@ -15,6 +15,7 @@ pub enum QuickItem {
     /// Opacity (Strength for Smudge).
     Opacity,
     Taper,
+    ColorNoise,
     /// Oils: the paint modes. Knife: Spread / Scrape.
     PaintMode,
     Loading,
@@ -63,11 +64,12 @@ impl QuickGroup {
 }
 
 impl QuickItem {
-    pub const ALL: [QuickItem; 25] = [
+    pub const ALL: [QuickItem; 26] = [
         QuickItem::Brush,
         QuickItem::Size,
         QuickItem::Opacity,
         QuickItem::Taper,
+        QuickItem::ColorNoise,
         QuickItem::PaintMode,
         QuickItem::Loading,
         QuickItem::Oiliness,
@@ -99,6 +101,7 @@ impl QuickItem {
             QuickItem::Opacity if tool == Tool::Watercolor => "Pigment",
             QuickItem::Opacity => "Opacity",
             QuickItem::Taper => "Taper",
+            QuickItem::ColorNoise => "Color noise",
             QuickItem::PaintMode if tool == Tool::Knife => "Spread / Scrape",
             QuickItem::PaintMode => "Paint mode",
             QuickItem::Loading => "Loading",
@@ -140,6 +143,7 @@ impl QuickItem {
         match self {
             Brush | Size | Opacity => brush,
             Taper => tool.paints() || tool == Tool::Eraser,
+            ColorNoise => tool.paints(),
             PaintMode | Loading | Oiliness | Thickness | DirtyBrush => tool.is_wet_medium(),
             Pressure => tool.paints() || tool == Tool::Smudge,
             HatchKind | HatchOptions => tool == Tool::Hatch,

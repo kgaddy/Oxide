@@ -193,6 +193,9 @@ pub struct Brush {
     pub jitter_angle: f32,
     pub jitter_size: f32,
     pub scatter: f32,
+    /// Color noise: the brush shifts its color a little per stroke, bristle
+    /// or stamp (off with a MultiColored brush).
+    pub color_noise: crate::ColorNoise,
     /// How strongly the paper texture affects this brush (0..=1): high =
     /// catches the tooth and skips valleys (pencil, dry brush); 0 = ignores it.
     pub grain: f32,
@@ -235,6 +238,7 @@ impl Default for Brush {
             jitter_angle: 0.0,
             jitter_size: 0.0,
             scatter: 0.0,
+            color_noise: crate::ColorNoise::default(),
             grain: 0.0,
         }
     }
@@ -305,6 +309,12 @@ impl Brush {
     /// Is this a MultiColored brush (two or more colors loaded)?
     pub fn is_multicolor(&self) -> bool {
         self.colors.len() >= 2
+    }
+
+    /// Is color noise on in `mode` for this brush? (Never with a
+    /// MultiColored brush: its colors are already chosen.)
+    pub fn noise_in(&self, mode: crate::NoiseMode) -> bool {
+        !self.is_multicolor() && self.color_noise.active_in(mode, self.bristles.is_some())
     }
 
     pub fn is_wet(&self) -> bool {

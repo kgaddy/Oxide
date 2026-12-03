@@ -5,7 +5,7 @@
 //! the tip looks like. A **medium** (oils & acrylics, ink, pencil, ...) says
 //! how the paint behaves. Any medium can use any brush preset.
 
-use oxide_engine::{Bristles, Brush, Color, FillOptions, PaintMode, Rotation, TaperEnds, Tip, WaterSettle};
+use oxide_engine::{Bristles, Brush, Color, ColorNoise, FillOptions, PaintMode, Rotation, TaperEnds, Tip, WaterSettle};
 
 /// How thick Oils & Acrylics paint is at Thickness 1 (the brush's impasto build).
 pub const OIL_THICKNESS_MAX: f32 = 0.13;
@@ -263,6 +263,8 @@ pub struct BrushShape {
     pub jitter_angle: f32,
     pub jitter_size: f32,
     pub scatter: f32,
+    /// Color noise: the brush shifts its color a little per stroke, bristle or stamp.
+    pub color_noise: ColorNoise,
 }
 
 impl Default for BrushShape {
@@ -288,6 +290,7 @@ impl Default for BrushShape {
             jitter_angle: 0.0,
             jitter_size: 0.0,
             scatter: 0.0,
+            color_noise: ColorNoise::default(),
         }
     }
 }
@@ -386,6 +389,7 @@ impl ToolState {
             jitter_angle: s.jitter_angle,
             jitter_size: s.jitter_size,
             scatter: s.scatter,
+            color_noise: s.color_noise,
             opacity: self.opacity,
             ..Brush::default()
         };

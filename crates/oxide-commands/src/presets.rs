@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use oxide_engine::{Bristles, Rotation, TaperEnds, Tip};
+use oxide_engine::{Bristles, ColorNoise, Rotation, TaperEnds, Tip};
 use serde::{Deserialize, Serialize};
 
 use crate::tools::BrushShape;
@@ -65,6 +65,13 @@ pub struct BrushPreset {
     pub jitter_size: f32,
     #[serde(default)]
     pub scatter: f32,
+    /// Color noise (missing in older files: off).
+    #[serde(default, skip_serializing_if = "is_default_noise")]
+    pub color_noise: ColorNoise,
+}
+
+fn is_default_noise(v: &ColorNoise) -> bool {
+    *v == ColorNoise::default()
 }
 
 fn one() -> f32 {
@@ -104,6 +111,7 @@ impl BrushPreset {
             jitter_angle: shape.jitter_angle,
             jitter_size: shape.jitter_size,
             scatter: shape.scatter,
+            color_noise: shape.color_noise,
         }
     }
 
@@ -139,6 +147,7 @@ impl BrushPreset {
             jitter_angle: self.jitter_angle,
             jitter_size: self.jitter_size,
             scatter: self.scatter,
+            color_noise: self.color_noise,
         }
     }
 
@@ -177,6 +186,7 @@ fn builtin(name: &str, radius: f32, hardness: f32, spacing: f32, roundness: f32,
         jitter_angle: 0.0,
         jitter_size: 0.0,
         scatter: 0.0,
+        color_noise: ColorNoise::default(),
     }
 }
 
@@ -381,6 +391,23 @@ mod tests {
         let preset = builtin("Nib", 7.0, 0.95, 0.04, 0.2, 45.0);
         let text = toml::to_string_pretty(&preset).unwrap();
         assert_eq!(toml::from_str::<BrushPreset>(&text).unwrap(), preset);
+        // Color noise is saved with the brush (and left out of files when off).
+        assert!(!text.contains("color_noise"));
+        let noisy = BrushPreset {
+            color_noise: ColorNoise {
+                enabled: true,
+                mode: oxide_engine::NoiseMode::Bristle,
+                hue: 0.1,
+                saturation: 0.0,
+                lightness: 0.4,
+                lightness_dir: oxide_engine::NoiseDir::Down,
+                ..Default::default()
+            },
+            ..preset
+        };
+        let text = toml::to_string_pretty(&noisy).unwrap();
+        assert_eq!(toml::from_str::<BrushPreset>(&text).unwrap(), noisy);
+        assert!(text.contains("lightness_dir = \"down\"") && !text.contains("hue_dir"), "only one-way directions are written:\n{text}");
     }
 
     #[test]
