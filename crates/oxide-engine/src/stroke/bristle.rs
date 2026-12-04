@@ -319,4 +319,34 @@ mod tests {
         let _ = Stroke::begin(&mut canvas, &flat, DabMode::Paint, 30.0, 30.0);
         assert!((0..60).all(|y| (0..60).all(|x| canvas.pixel(x, y).unwrap().a == 0.0)));
     }
+
+    /// The rightmost painted column after a flat bristle brush goes right to
+    /// x = 80, slows into a tiny hook (a 2 px half circle in 0.1 px pen
+    /// samples, as a hand does when it reverses) and heads back.
+    fn reach_after_scrubbing_back() -> usize {
+        let mut canvas = Canvas::new(120, 80, Color::TRANSPARENT);
+        let flat = Brush { roundness: 0.3, rotation: Rotation::FollowStroke, ..bristle_brush(60, 0.5) };
+        let mut stroke = Stroke::begin(&mut canvas, &flat, DabMode::Paint, 20.0, 40.0);
+        for x in 21..=80 {
+            stroke.line_to(&mut canvas, &flat, x as f32, 40.0);
+        }
+        for i in 1..=60 {
+            let a = i as f32 / 60.0 * std::f32::consts::PI;
+            stroke.line_to(&mut canvas, &flat, 80.0 + 2.0 * a.sin(), 42.0 - 2.0 * a.cos());
+        }
+        for x in (40..80).rev() {
+            stroke.line_to(&mut canvas, &flat, x as f32, 44.0);
+        }
+        stroke.finish(&mut canvas, &flat);
+        (0..120).rev().find(|&x| (0..80).any(|y| canvas.pixel(x, y).unwrap().a > 0.05)).unwrap()
+    }
+
+    #[test]
+    fn flat_bristle_brush_scrubbing_back_does_not_swivel() {
+        // The tip turns as the brush travels, not on the spot: the hook is
+        // tiny, so the tip barely turns and drags straight back. (Spinning
+        // round in the hook paints a disc a brush radius past the turn.)
+        let reach = reach_after_scrubbing_back();
+        assert!(reach < 88, "the tip spun round at the turn, painting out to x = {reach}");
+    }
 }

@@ -525,7 +525,7 @@ impl OxideApp {
         brush
     }
 
-    /// The Color panel's MultiColored checkbox (same as ⌥M).
+    /// The Quick section's MultiColored checkbox (same as ⌥M).
     fn run_command_multicolor(&mut self) {
         self.multicolor_on = !self.multicolor_on;
         if self.multicolor_on && self.multicolor.is_empty() {
@@ -822,7 +822,7 @@ impl OxideApp {
             Command::MultiColor => {
                 self.run_command_multicolor();
                 if self.multicolor_on && self.multicolor.len() < 2 {
-                    self.info("MultiColored brush: add colors with \"Add current color\" or ⌥-click swatches (Color panel).");
+                    self.info("MultiColored brush: add colors with \"Add current color\" (add the MultiColored brush control to the Quick section).");
                 }
             }
             Command::DuplicateLayer => self.document.duplicate_active_layer(),

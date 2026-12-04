@@ -79,6 +79,8 @@ pub struct Stroke {
     /// Smoothed direction of travel (unit vector), for bristle streaks.
     dir: (f32, f32),
     has_direction: bool,
+    /// Where the stroke began (its first direction is measured from here).
+    origin: (f32, f32),
     /// Dabs placed but not painted yet, in case the brush lifts off soon.
     tail: VecDeque<PendingDab>,
     /// The hairs of a bristle brush (empty for stamped tips, or until the first step).
@@ -190,6 +192,7 @@ impl Stroke {
             placed: 0,
             dir: (cos, sin),
             has_direction: false,
+            origin: (x, y),
             tail: VecDeque::new(),
             bristles: Vec::new(),
             travelled: 0.0,
@@ -215,17 +218,23 @@ impl Stroke {
         if len == 0.0 {
             return;
         }
-        self.turn_toward(dx / len, dy / len);
+        let (ux, uy) = (dx / len, dy / len);
 
         let step = brush.step();
         // Distance along this segment where the next dab goes.
         let mut d = step - self.since_last_dab;
+        // The tip turns dab by dab, by how far the brush has moved.
+        let mut turned = 0.0;
         while d <= len {
             let t = d / len;
+            let (px, py) = (lx + dx * t, ly + dy * t);
+            self.turn_toward(brush, (ux, uy), (px, py), d - turned, self.travelled + d);
+            turned = d;
             let pressure = from_pressure + (point.pressure - from_pressure) * t;
-            self.place_at(canvas, brush, lx + dx * t, ly + dy * t, pressure, pen_angle, self.travelled + d);
+            self.place_at(canvas, brush, px, py, pressure, pen_angle, self.travelled + d);
             d += step;
         }
+        self.turn_toward(brush, (ux, uy), (x, y), len - turned, self.travelled + len);
         self.since_last_dab = len - (d - step);
         self.travelled += len;
         self.last = (x, y);
@@ -332,16 +341,39 @@ impl Stroke {
         })
     }
 
-    /// Smoothly turn the travel direction toward (x, y), so mouse jitter
-    /// doesn't scramble the bristle streaks.
-    fn turn_toward(&mut self, x: f32, y: f32) {
-        if !self.has_direction {
-            self.dir = (x, y);
-            self.has_direction = true;
+    /// Turn the travel direction toward `heading` (a unit vector) after the
+    /// brush moved `moved` pixels, reaching `at` (`along` pixels into the stroke).
+    ///
+    /// Like a real brush, the tip turns as it travels, not on the spot: it
+    /// comes round over about a brush width of travel, however densely the
+    /// pen is sampled. So a sharp change of direction doesn't spin the hairs
+    /// round in place (which paints a fan or a circle); the brush drags
+    /// through the corner and swings round along the new path.
+    fn turn_toward(&mut self, brush: &Brush, heading: (f32, f32), at: (f32, f32), moved: f32, along: f32) {
+        let (mut x, mut y) = heading;
+        let settle = turn_length(brush);
+        // Starting out: face along the line from where the stroke began, so a
+        // wobble in the first pen samples doesn't set the brush off askew.
+        if along < settle {
+            let (cx, cy) = (at.0 - self.origin.0, at.1 - self.origin.1);
+            let chord = (cx * cx + cy * cy).sqrt();
+            if chord > 0.5 {
+                (x, y) = (cx / chord, cy / chord);
+            }
+            if chord > 0.5 || !self.has_direction {
+                self.dir = (x, y);
+                self.has_direction = true;
+            }
             return;
         }
         let (ox, oy) = self.dir;
-        let (nx, ny) = (ox * 0.7 + x * 0.3, oy * 0.7 + y * 0.3);
+        // A bristle brush looks the same turned half way round: going back
+        // the way it came (scrubbing), it drags back without swivelling.
+        if brush.bristles.is_some() && x * ox + y * oy < 0.0 {
+            (x, y) = (-x, -y);
+        }
+        let k = 1.0 - (-moved.max(0.0) / settle).exp();
+        let (nx, ny) = (ox + (x - ox) * k, oy + (y - oy) * k);
         let len = (nx * nx + ny * ny).sqrt();
         if len > 1e-4 {
             self.dir = (nx / len, ny / len);
@@ -682,6 +714,12 @@ fn end_rough(brush: &Brush, dab: &PendingDab, end: f32) -> f32 {
 }
 
 /// How many dabs to hold back for the lift-off taper.
+/// How far (canvas pixels) the brush travels while its tip turns most of the
+/// way (about 63%) toward a new direction: a little under a brush width.
+fn turn_length(brush: &Brush) -> f32 {
+    (brush.radius * 0.75).max(3.0)
+}
+
 fn lift_off_dabs(brush: &Brush) -> usize {
     let lift = brush.lift_off.clamp(0.0, 1.0);
     if lift <= 0.0 {

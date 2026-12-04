@@ -690,8 +690,6 @@ impl OxideApp {
         ui.label("Pigments");
         self.pigment_swatches(ui);
         self.recent_swatches(ui);
-        ui.add_space(6.0);
-        self.multicolor_controls(ui);
         if self.mix_key {
             ui.colored_label(ui.visuals().warn_fg_color, "Mix Color: picked colors mix into the current one");
         }
@@ -777,7 +775,7 @@ impl OxideApp {
                 }
             }
         });
-        self.swatch_clicked(clicked, ui);
+        self.swatch_clicked(clicked);
     }
 
     /// The last colors used, under a "Recent" label (nothing until there are some).
@@ -795,19 +793,15 @@ impl OxideApp {
                 }
             }
         });
-        self.swatch_clicked(clicked, ui);
+        self.swatch_clicked(clicked);
     }
 
-    /// Paint with a clicked swatch, or ⌥-click: load it onto the MultiColored brush.
-    fn swatch_clicked(&mut self, color: Option<Color>, ui: &egui::Ui) {
+    /// Paint with a clicked swatch.
+    fn swatch_clicked(&mut self, color: Option<Color>) {
         let Some(color) = color else { return };
-        if ui.input(|i| i.modifiers.alt) {
-            self.add_multicolor(color);
-        } else {
-            self.pick_color(color);
-            if !self.tool.paints() {
-                self.tool = Tool::OilsAcrylics;
-            }
+        self.pick_color(color);
+        if !self.tool.paints() {
+            self.tool = Tool::OilsAcrylics;
         }
     }
 
