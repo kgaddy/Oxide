@@ -837,7 +837,7 @@ mod tests {
                 oiliness: 0.15,
                 wet_medium: true,
                 paint_mode: PaintMode::PaintMix,
-                bristles: bristles.clone(),
+                bristles,
                 ..Brush::default()
             };
             for k in 0..60 {

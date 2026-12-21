@@ -272,16 +272,13 @@ impl OxideApp {
             self.renaming_group_row = None;
         }
         if let Some(dragging) = self.layer_drag {
-            let (pointer, released, cancel) =
-                ui.input(|inp| (inp.pointer.interact_pos(), !inp.pointer.primary_down(), inp.key_pressed(egui::Key::Escape)));
+            let (pointer, released, cancel) = ui.input(|inp| (inp.pointer.interact_pos(), !inp.pointer.primary_down(), inp.key_pressed(egui::Key::Escape)));
             // Dropped away from the list (or Esc): nothing moves.
             let (left, right) = (rows[0].0.left() - 40.0, rows[0].0.right() + 40.0);
-            let target = pointer
-                .filter(|p| (left..=right).contains(&p.x) && !cancel)
-                .and_then(|p| match dragging {
-                    Dragging::Layer(_) => drop_target(&rows, p.y, self.document.layers()),
-                    Dragging::Group(id) => group_drop_target(&rows, p.y, self.document.layers(), id),
-                });
+            let target = pointer.filter(|p| (left..=right).contains(&p.x) && !cancel).and_then(|p| match dragging {
+                Dragging::Layer(_) => drop_target(&rows, p.y, self.document.layers()),
+                Dragging::Group(id) => group_drop_target(&rows, p.y, self.document.layers(), id),
+            });
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             if let Some(t) = &target {
                 // A line where the layer will land (indented when it goes into a group).
@@ -526,7 +523,10 @@ pub(super) enum Dragging {
 #[derive(Clone, Copy)]
 enum DropRow {
     /// A group's header; `top` is its top layer.
-    Group { id: u32, top: usize },
+    Group {
+        id: u32,
+        top: usize,
+    },
     Layer(usize),
     Paper,
 }
@@ -562,11 +562,7 @@ fn drop_target(rows: &[(egui::Rect, DropRow)], y: f32, layers: &[oxide_engine::L
     Some(match row {
         DropRow::Layer(j) => {
             let group = layers[j].group;
-            if upper {
-                DropTarget { slot: j + 1, group, line_y: rect.top() }
-            } else {
-                DropTarget { slot: j, group, line_y: rect.bottom() }
-            }
+            if upper { DropTarget { slot: j + 1, group, line_y: rect.top() } } else { DropTarget { slot: j, group, line_y: rect.bottom() } }
         }
         DropRow::Group { id, top } => {
             if upper {

@@ -124,7 +124,9 @@ impl OxideServer {
         run(&self.session, Command::SetBrush(Box::new(a)))
     }
 
-    #[tool(description = "Paint one stroke through the given points with the current tool, color, and brush. Points are [x, y], [x, y, pressure] or [x, y, pressure, twist] (twist: degrees the tip turns there, blended between points).")]
+    #[tool(
+        description = "Paint one stroke through the given points with the current tool, color, and brush. Points are [x, y], [x, y, pressure] or [x, y, pressure, twist] (twist: degrees the tip turns there, blended between points)."
+    )]
     async fn stroke(&self, Parameters(a): Parameters<StrokeArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::Stroke(a))
     }
