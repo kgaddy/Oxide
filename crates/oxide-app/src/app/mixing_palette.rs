@@ -307,7 +307,7 @@ impl OxideApp {
                     }
                 } else {
                     let pressure = if pen.is_pen && pen.pressure > 0.0 { crate::pen::apply_curve(pen.pressure, self.app_settings.pressure_curve) } else { 1.0 };
-                    let point = StrokePoint { x: p.x, y: p.y, pressure, tilt: None, rotation: None };
+                    let point = StrokePoint { x: p.x, y: p.y, pressure, tilt: None, rotation: None, twist: 0.0 };
                     match &mut mp.stroke {
                         None => {
                             palette.begin_stroke();

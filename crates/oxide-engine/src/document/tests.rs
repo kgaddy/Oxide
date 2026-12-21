@@ -141,6 +141,78 @@ fn undo_add_move_rename_visibility() {
 }
 
 #[test]
+fn drag_layer_far_and_into_a_group_is_one_undo_step() {
+    let mut doc = Document::new(10, 10, Color::WHITE);
+    for _ in 0..3 {
+        doc.add_layer(); // Layers 1..4, bottom to top
+    }
+    let names = |doc: &Document| doc.layers().iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    // Group the top two.
+    doc.set_active(3);
+    let gid = doc.group_active_layer().unwrap();
+    doc.set_active(2);
+    doc.move_active_layer(1); // Layer 3 joins (in place)
+    assert_eq!(doc.layers()[2].group, Some(gid));
+
+    // Drag the bottom layer to the top of the group, into it.
+    assert!(doc.move_layer_to(0, 3, Some(gid)));
+    assert_eq!(names(&doc), ["Layer 2", "Layer 3", "Layer 4", "Layer 1"]);
+    assert_eq!(doc.layers()[3].group, Some(gid));
+    assert_eq!(doc.active_index(), 3);
+    doc.undo();
+    assert_eq!(names(&doc), ["Layer 1", "Layer 2", "Layer 3", "Layer 4"]);
+    assert_eq!(doc.layers()[0].group, None);
+    assert_eq!(doc.layers()[3].group, Some(gid), "the others keep their group");
+    doc.redo();
+    assert_eq!(names(&doc), ["Layer 2", "Layer 3", "Layer 4", "Layer 1"]);
+    assert_eq!(doc.layers()[3].group, Some(gid));
+
+    // Drag it back down and out; dropping in place in the same group is nothing.
+    assert!(!doc.move_layer_to(3, 3, Some(gid)));
+    assert!(doc.move_layer_to(3, 0, None));
+    assert_eq!(names(&doc), ["Layer 1", "Layer 2", "Layer 3", "Layer 4"]);
+    assert_eq!(doc.layers()[0].group, None);
+    // Leaving a group without moving.
+    assert!(doc.move_layer_to(3, 3, None));
+    assert_eq!(doc.undo_description(), Some("Move layer out of group"));
+}
+
+#[test]
+fn drag_a_whole_group_keeps_its_order_and_is_one_undo_step() {
+    let mut doc = Document::new(10, 10, Color::WHITE);
+    for _ in 0..4 {
+        doc.add_layer(); // Layers 1..5, bottom to top
+    }
+    let names = |doc: &Document| doc.layers().iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    // Group Layers 2 and 3 (indices 1 and 2).
+    doc.set_active(2);
+    let gid = doc.group_active_layer().unwrap();
+    doc.set_active(1);
+    doc.move_active_layer(1); // Layer 2 joins in place
+    assert_eq!(doc.group_span(gid), Some((1, 2)));
+
+    // To the top, with an outside layer current.
+    doc.set_active(4);
+    assert!(doc.move_group_to(gid, 5));
+    assert_eq!(names(&doc), ["Layer 1", "Layer 4", "Layer 5", "Layer 2", "Layer 3"]);
+    assert_eq!(doc.group_span(gid), Some((3, 4)));
+    assert_eq!(doc.layers()[doc.active_index()].name, "Layer 5", "the current layer stays current");
+    assert_eq!(doc.undo_description(), Some("Move group"));
+    doc.undo();
+    assert_eq!(names(&doc), ["Layer 1", "Layer 2", "Layer 3", "Layer 4", "Layer 5"]);
+    doc.redo();
+    assert_eq!(names(&doc), ["Layer 1", "Layer 4", "Layer 5", "Layer 2", "Layer 3"]);
+
+    // To the bottom, with a member current; in place does nothing.
+    doc.set_active(4);
+    assert!(!doc.move_group_to(gid, 3) && !doc.move_group_to(gid, 5));
+    assert!(doc.move_group_to(gid, 0));
+    assert_eq!(names(&doc), ["Layer 2", "Layer 3", "Layer 1", "Layer 4", "Layer 5"]);
+    assert_eq!(doc.layers()[doc.active_index()].name, "Layer 3");
+    assert!(doc.layers()[..2].iter().all(|l| l.group == Some(gid)));
+}
+
+#[test]
 fn slider_drag_is_one_undo_step() {
     let mut doc = Document::new(10, 10, Color::WHITE);
     for step in 1..=10 {
@@ -1172,4 +1244,164 @@ fn water_is_undone_and_saved() {
     assert!(doc.layers()[0].canvas.water().iter().all(|&w| w == 0.0), "undo dries the paper again");
     doc.redo();
     assert_eq!(doc.layers()[0].canvas.water(), water.as_slice(), "redo brings the water back");
+}
+
+#[test]
+fn crop_keeps_the_part_inside_and_undoes() {
+    let mut doc = Document::new(20, 10, Color::WHITE);
+    paint_dot(&mut doc, 12.0, 5.0, Color::BLACK);
+    doc.add_layer();
+    doc.take_dirty();
+    let before = doc.state_id();
+    assert!(doc.crop(Region::new(8, 2, 18, 9)));
+    assert_eq!((doc.width(), doc.height()), (10, 7));
+    assert_eq!(doc.layers().len(), 2);
+    assert!(doc.layers().iter().all(|l| l.canvas.width() == 10 && l.canvas.height() == 7));
+    // The dot at (12, 5) is now at (4, 3).
+    assert_eq!(doc.composite_pixel(4, 3), Some(Color::BLACK));
+    assert_eq!(doc.take_dirty().map(|r| (r.x1, r.y1)), Some((10, 7)), "the whole (new) canvas is redrawn");
+    assert_eq!(doc.undo_description(), Some("Crop"));
+
+    doc.undo();
+    assert_eq!((doc.width(), doc.height()), (20, 10));
+    assert_eq!(doc.composite_pixel(12, 5), Some(Color::BLACK));
+    assert_eq!(doc.state_id(), before);
+    doc.redo();
+    assert_eq!((doc.width(), doc.height()), (10, 7));
+    assert_eq!(doc.composite_pixel(4, 3), Some(Color::BLACK));
+    // Painting still works (and undoes) at the new size.
+    paint_dot(&mut doc, 1.0, 1.0, RED);
+    doc.undo();
+    assert_eq!((doc.width(), doc.height()), (10, 7));
+}
+
+#[test]
+fn crop_refuses_empty_or_whole_and_clamps() {
+    let mut doc = Document::new(20, 10, Color::WHITE);
+    assert!(!doc.crop(Region::new(5, 5, 5, 9)), "empty");
+    assert!(!doc.crop(Region::new(0, 0, 20, 10)), "already the whole canvas");
+    assert!(!doc.crop(Region::new(0, 0, 50, 50)), "clamped to the whole canvas");
+    assert!(doc.crop(Region::new(10, 0, 50, 50)));
+    assert_eq!((doc.width(), doc.height()), (10, 10));
+}
+
+#[test]
+fn crop_to_selection_crops_masks_and_selection() {
+    let mut doc = Document::new(20, 20, Color::WHITE);
+    assert!(!doc.crop_to_selection(), "nothing selected");
+    doc.select(&SelectShape::Rect { x0: 5.0, y0: 6.0, x1: 15.0, y1: 12.0 }, SelectMode::Replace);
+    assert!(doc.add_mask());
+    assert!(doc.crop_to_selection());
+    assert_eq!((doc.width(), doc.height()), (10, 6));
+    let sel = doc.selection().expect("still selected");
+    assert_eq!(sel.len(), 60);
+    assert!(sel.iter().all(|&v| v > 0.99), "the whole cropped canvas is selected");
+    assert_eq!(doc.layers()[0].mask.as_ref().unwrap().data.len(), 60);
+    doc.undo();
+    assert_eq!(doc.selection().unwrap().len(), 400);
+    assert_eq!(doc.layers()[0].mask.as_ref().unwrap().data.len(), 400);
+}
+
+#[test]
+fn a_faint_leftover_selection_is_no_selection() {
+    // Subtracting a slightly different shape leaves a faint ring along its
+    // soft edge. Nothing in it is half selected, so no outline shows: it must
+    // not stay around and keep the brush from painting.
+    let mut doc = Document::new(60, 60, Color::WHITE);
+    doc.select(&SelectShape::Ellipse { x0: 10.0, y0: 10.0, x1: 50.0, y1: 50.0 }, SelectMode::Replace);
+    doc.select(&SelectShape::Ellipse { x0: 9.6, y0: 9.6, x1: 50.3, y1: 50.3 }, SelectMode::Subtract);
+    assert!(doc.selection().is_none(), "the faint ring is dropped");
+    let brush = Brush { radius: 4.0, color: RED, ..Brush::default() };
+    doc.begin_stroke();
+    let mut stroke = Stroke::begin(doc.active_canvas(), &brush, DabMode::Paint, 30.0, 30.0);
+    stroke.line_to(doc.active_canvas(), &brush, 40.0, 30.0);
+    doc.end_stroke();
+    assert_eq!(doc.composite_pixel(35, 30), Some(RED), "painting works again");
+    // Undo brings back the ellipse that was there before the subtract.
+    doc.undo();
+    doc.undo();
+    assert_eq!(doc.selection_bounds(), Some(Region::new(10, 10, 50, 50)));
+}
+
+// ----- Import layers from another painting -----
+
+/// A 20×20 painting: "Base" with a red dot at (5, 5), "Ink" (multiply, 50%)
+/// and "Hair" both in group "Head".
+fn other_painting() -> Document {
+    let mut src = Document::new(20, 20, Color::WHITE);
+    src.rename_layer(0, "Base".into());
+    paint_dot(&mut src, 5.0, 5.0, RED);
+    src.add_layer();
+    src.rename_layer(1, "Ink".into());
+    src.set_opacity(1, 0.5);
+    src.set_layer_blend(1, BlendMode::Multiply);
+    src.group_active_layer();
+    src.add_layer(); // joins the group
+    src.rename_layer(2, "Hair".into());
+    src
+}
+
+#[test]
+fn import_layers_copies_paint_and_settings_as_one_undo_step() {
+    let src = other_painting();
+    let mut doc = Document::new(20, 20, Color::WHITE);
+    doc.add_layer();
+    doc.set_active(0);
+    assert_eq!(doc.import_layers(&src, &[1, 0, 1]), Ok(2), "bottom-first order, duplicates ignored");
+    let names: Vec<&str> = doc.layers().iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["Layer 1", "Base", "Ink", "Layer 2"], "above the current layer, in the source's order");
+    assert_eq!(doc.active_index(), 2, "the top imported layer is current");
+    assert_eq!(doc.layers()[1].canvas.pixel(5, 5), src.layers()[0].canvas.pixel(5, 5), "paint copied");
+    assert_eq!((doc.layers()[2].opacity, doc.layers()[2].blend), (0.5, BlendMode::Multiply));
+    let ink = doc.group(doc.layers()[2].group.expect("grouped")).unwrap();
+    assert_eq!(ink.name, "Group 1", "its group came along");
+    assert_eq!(doc.layers()[1].group, None);
+
+    doc.undo();
+    assert_eq!(doc.layers().len(), 2, "one undo removes them all");
+    assert!(doc.groups().iter().all(|g| doc.layers().iter().all(|l| l.group != Some(g.id))));
+    doc.redo();
+    assert_eq!(doc.layers().len(), 4);
+    assert_eq!(doc.layers()[2].group.and_then(|g| doc.group(g)).map(|g| g.name.as_str()), Some("Group 1"));
+}
+
+#[test]
+fn imported_groups_stay_together() {
+    let src = other_painting();
+    let mut doc = Document::new(20, 20, Color::WHITE);
+    doc.import_layers(&src, &[1, 2]).unwrap();
+    let (a, b) = (doc.layers()[1].group, doc.layers()[2].group);
+    assert!(a.is_some() && a == b, "both in one new group");
+    // Importing again while inside that group: the new group goes above it, not inside.
+    doc.set_active(1);
+    doc.import_layers(&src, &[1, 2]).unwrap();
+    let groups: Vec<Option<u32>> = doc.layers().iter().map(|l| l.group).collect();
+    assert_eq!(groups[1..3], [a, a], "first group untouched");
+    assert!(groups[3].is_some() && groups[3] == groups[4] && groups[3] != a, "second import is its own group, above");
+    // An ungrouped layer imported inside a group joins it (like a new layer).
+    doc.set_active(1);
+    doc.import_layers(&src, &[0]).unwrap();
+    assert_eq!(doc.layers()[2].group, a);
+}
+
+#[test]
+fn import_layers_from_a_different_size_centers_them() {
+    let src = other_painting(); // 20×20, dot at (5, 5)
+    let mut doc = Document::new(30, 10, Color::WHITE);
+    doc.import_layers(&src, &[0]).unwrap();
+    let layer = &doc.layers()[1];
+    assert_eq!((layer.canvas.width(), layer.canvas.height()), (30, 10));
+    // Offset (5, -5): source (5, 5) lands at (10, 0).
+    assert_eq!(layer.canvas.pixel(10, 0), src.layers()[0].canvas.pixel(5, 5));
+}
+
+#[test]
+fn only_one_tracing_layer_after_import() {
+    let mut src = other_painting();
+    src.set_tracing(0, true);
+    let mut doc = Document::new(20, 20, Color::WHITE);
+    doc.import_layers(&src, &[0]).unwrap();
+    assert!(doc.layers()[1].tracing, "kept: there was none");
+    doc.import_layers(&src, &[0]).unwrap();
+    assert!(!doc.layers()[2].tracing && doc.layers()[2].locked, "not a second tracing layer (still locked)");
 }

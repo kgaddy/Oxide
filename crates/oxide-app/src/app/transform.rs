@@ -244,7 +244,7 @@ impl OxideApp {
         let mut apply = false;
         let mut cancel = false;
 
-        egui::Window::new("Transform").anchor(egui::Align2::CENTER_TOP, [0.0, 36.0]).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Transform").order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, 36.0]).collapsible(false).resizable(false).show(ctx, |ui| {
             egui::Grid::new("transform-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Move");
                 ui.horizontal(|ui| {

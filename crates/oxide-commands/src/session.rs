@@ -18,6 +18,7 @@ use crate::hatch::{HatchDirection, HatchSettings, hatch_lines_with_edge, paint_h
 use crate::palette::{add_note_line, add_paint_swatch, new_palette, parse_hex, to_hex};
 use crate::presets::{self, BrushPreset};
 use crate::tools::{DEFAULT_DRYING, SWATCHES, Tool, ToolState, WaterMode};
+use crate::user_palettes;
 
 /// Safety limits so a runaway caller can't freeze or exhaust the machine.
 pub const MAX_SIDE: u32 = 8192;
@@ -229,6 +230,7 @@ impl Session {
                 Ok(Output::Json(self.layers_json()))
             }
             Command::ImportImage(a) => self.import_image(a),
+            Command::ImportLayers(a) => self.import_layers(a),
             Command::Copy(_) => {
                 self.clip = Some(self.document.copy_selected().ok_or("Nothing to copy (the selected part of this layer is empty).")?);
                 let c = self.clip.as_ref().expect("just set");
@@ -334,6 +336,7 @@ impl Session {
                 Ok(Output::Json(json!({"imported": names, "now_using": names.first()})))
             }
             Command::TransformLayer(a) => self.transform_layer(a),
+            Command::Crop(a) => self.crop(a),
             Command::Dry(a) => {
                 if a.all.unwrap_or(false) {
                     self.document.dry_all();
@@ -386,6 +389,27 @@ impl Session {
                     }
                 }
                 Ok(Output::Text(palette.notes.clone()))
+            }
+            Command::ListPalettes(_) => Ok(Output::Json(list_palettes())),
+            Command::LoadPalette(a) => {
+                let list = user_palettes::saved_palettes();
+                let saved = user_palettes::find(&list, &a.name).ok_or_else(|| {
+                    let names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
+                    if names.is_empty() {
+                        "There are no saved mixing palettes (color groups from list_palettes are plain hex colors: use them with set_color or palette_add_swatch).".to_string()
+                    } else {
+                        format!("No saved mixing palette named \"{}\". Saved palettes: {}.", a.name.trim(), names.join(", "))
+                    }
+                })?;
+                let palette = user_palettes::load_palette_file(&saved.path)?;
+                let notes = palette.notes.trim().to_string();
+                self.document.palette = Some(Box::new(palette));
+                let mut text = format!("Loaded \"{}\" as the mixing palette (a copy: the saved one doesn't change).", saved.name);
+                if !notes.is_empty() {
+                    text.push_str(&format!("\nNotes:\n{notes}"));
+                }
+                text.push_str("\nLook at it with snapshot target \"palette\"; pick its colors with palette_pick.");
+                Ok(Output::Text(text))
             }
         }
     }
@@ -692,7 +716,8 @@ impl Session {
             match p.as_slice() {
                 [x, y] => points.push(StrokePoint { pressure: default_pressure, ..StrokePoint::mouse(*x, *y) }),
                 [x, y, pressure] => points.push(StrokePoint { pressure: pressure.clamp(0.0, 1.0), ..StrokePoint::mouse(*x, *y) }),
-                _ => return Err("Each point is [x, y] or [x, y, pressure].".into()),
+                [x, y, pressure, twist] => points.push(StrokePoint { pressure: pressure.clamp(0.0, 1.0), twist: *twist, ..StrokePoint::mouse(*x, *y) }),
+                _ => return Err("Each point is [x, y], [x, y, pressure] or [x, y, pressure, twist].".into()),
             }
         }
         if a.smooth.unwrap_or(false) {
@@ -818,6 +843,27 @@ impl Session {
         Ok(Output::Text(format!("Hatched {} lines with {}", lines.len(), self.tool.label())))
     }
 
+    fn crop(&mut self, a: CropArgs) -> R {
+        let (w, h) = (self.document.width(), self.document.height());
+        let done = if a.selection.unwrap_or(false) {
+            if self.document.selection().is_none() {
+                return Err("Nothing selected to crop to (select first, or give x0, y0, x1, y1).".into());
+            }
+            self.document.crop_to_selection()
+        } else {
+            let (Some(x0), Some(y0), Some(x1), Some(y1)) = (a.x0, a.y0, a.x1, a.y1) else {
+                return Err("Give the box to keep (x0, y0, x1, y1), or selection: true.".into());
+            };
+            let px = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
+            let region = oxide_engine::Region::new(px(x0.min(x1), w), px(y0.min(y1), h), px(x0.max(x1), w), px(y0.max(y1), h));
+            self.document.crop(region)
+        };
+        if !done {
+            return Err(format!("Nothing to crop: the box is empty or already the whole {w} × {h} canvas."));
+        }
+        Ok(Output::Text(format!("Cropped from {w} × {h} to {} × {} px.", self.document.width(), self.document.height())))
+    }
+
     fn transform_layer(&mut self, a: TransformLayerArgs) -> R {
         let fit = match a.fit.as_deref() {
             None => None,
@@ -907,6 +953,13 @@ impl Session {
             self.document.add_layer();
         }
         self.document.seal_history();
+        Ok(Output::Json(self.layers_json()))
+    }
+
+    fn import_layers(&mut self, a: ImportLayersArgs) -> R {
+        let source = crate::import::load_painting(std::path::Path::new(&a.path))?;
+        let picked = crate::import::pick_layers(&source, &a.indices.unwrap_or_default(), &a.names.unwrap_or_default())?;
+        self.document.import_layers(&source, &picked)?;
         Ok(Output::Json(self.layers_json()))
     }
 
@@ -1074,6 +1127,21 @@ impl Session {
     }
 }
 
+/// `list_palettes`: the saved mixing palettes (name and notes) and the
+/// Color panel's color groups (name and hex colors).
+fn list_palettes() -> Value {
+    let mixing: Vec<Value> = user_palettes::saved_palettes()
+        .iter()
+        .map(|p| {
+            let notes = user_palettes::load_palette_file(&p.path).map(|d| d.notes).unwrap_or_default();
+            json!({"name": p.name, "notes": notes})
+        })
+        .collect();
+    let groups: Vec<Value> =
+        user_palettes::color_groups().iter().map(|g| json!({"name": g.name, "colors": g.colors().map(to_hex).collect::<Vec<_>>()})).collect();
+    json!({"mixing_palettes": mixing, "color_groups": groups})
+}
+
 /// One brush for `list_brushes`. The setting names match `set_brush`, so a
 /// caller can pass them back as they are (`size` is the radius).
 fn preset_json(p: &BrushPreset, saved: bool) -> Value {
@@ -1189,6 +1257,7 @@ fn smooth_path(points: &[StrokePoint]) -> Vec<StrokePoint> {
                 x: cr(p0.x, p1.x, p2.x, p3.x),
                 y: cr(p0.y, p1.y, p2.y, p3.y),
                 pressure: p1.pressure + (p2.pressure - p1.pressure) * t,
+                twist: p1.twist + (p2.twist - p1.twist) * t,
                 ..p1
             });
         }
@@ -1213,9 +1282,9 @@ pub const DESCRIBE: &str = "Oxide is a natural-media painting app (oils & acryli
 - Color noise (set_brush color_noise: true, color_noise_mode, color_noise_hue / _saturation / _lightness 0–1): the brush shifts its color a little, both ways around the picked color, so strokes aren't flat. Each can go one way only: color_noise_hue_dir both / forward / back, color_noise_saturation_dir both / richer / duller, color_noise_lightness_dir both / lighter / darker (e.g. darker only for shadowy foliage). Modes: stroke (each stroke one new color, any brush: overlapping grass blades or leaves get form without shading), bristle (each hair its own shade, new order each stroke: streaky, lively oil paint; bristle brushes; keep it low, ~0.1–0.2), stamp (each dab its own shade: texture inside the stroke; stamped tips, best with a texture tip, wide spacing and scatter). Off with a MultiColored brush. The same stroke always gets the same colors.
 - MultiColored brush (set_multicolor colors: [\"#C8553D\", \"Ultramarine Blue\"]): 2–6 colors loaded side by side across the brush; strokes start striped and the colors blend toward their average as you paint. Best with a flat brush following the stroke. Empty list = one color again.
 - Engraving / pen-and-ink hatching: set_tool hatch (crisp lines that taper to a point at both ends), then hatch with rail_a and rail_b (two guide curves, e.g. a leaf's midrib and edge): evenly spaced lines fill between them, direction across (rail to rail) or along (beside the rails, like down a stem; along can take an edge, a third curve across the gap that the lines start on, like the round edge of a form); spacing in px, fade thins each line from start to end (across: toward rail B; along: toward the rails' last points), wobble makes them hand-made, slant leans them toward the tip, bend curves them, break_up 0–1 breaks them into dashes then dots as they thin (light on a form), vary 0–1 makes line widths uneven (thicker and thinner, swelling along each line). Any brush can taper its strokes with set_brush taper 0–1 (taper_ends both / start / end: which end comes to a point; for hatch lines the end is rail B, or the rails' last points along); rough_ends 0–1 breaks the ends up into dry, streaky bristle marks, over the taper or a few brush widths without one (taper_ends picks the ends too; oils start at 0.6). Build tone with denser spacing or a second, crossing hatch.
-- Pressure (0–1) per point changes size/opacity/mixing like a pen. Use 3-value points [x, y, pressure] for tapered or expressive strokes; `smooth: true` draws a curve through sparse points.
+- Pressure (0–1) per point changes size/opacity/mixing like a pen. Use 3-value points [x, y, pressure] for tapered or expressive strokes, or 4-value [x, y, pressure, twist] to also turn the tip by twist degrees (on top of its angle and rotation mode; a flat brush turning mid-stroke goes from broad to a thin edge); `smooth: true` draws a curve through sparse points.
 - The surface is textured paper/canvas (set_paper); grainy brushes catch its tooth.
-- Layers: add_layer, select_layer, set_layer (name, opacity, visible, locked, lock_transparency, tracing), move_layer, delete_layer, duplicate_layer, merge_down, merge_visible, clear_layer. dry locks wet paint so later strokes glide over it. Merging dries the merged paint.
+- Layers: add_layer, select_layer, set_layer (name, opacity, visible, locked, lock_transparency, tracing), move_layer, delete_layer, duplicate_layer, merge_down, merge_visible, clear_layer. import_layers copies layers (by indices or names, or all) from another .oxide painting above the current layer. dry locks wet paint so later strokes glide over it. Merging dries the merged paint.
 - Watercolor: set_tool watercolor lays transparent washes (opacity = how strong the pigment is; 0.3–0.6 for washes). Each stroke settles when it ends: pigment spreads through its water and keeps a crisp, slightly darker edge where the water stops (set_brush water 0–1 = how far it spreads and bleeds, edge_darkening 0–1, granulation 0–1 = pigment settling into the paper grain, best on rough or cold_press paper). The paper stays wet: strokes into a wet wash bleed into it (wet-in-wet). set_paint_mode water paints clear water (re-wets and softens dried paint, spreads and lightens wet paint), lift takes color off (wet paint easily, dried paint gently), paint goes back to pigment. Scripts don't dry by themselves: let_dry seconds (with a 30 s drying time by default) dries washes; at about half dry (let_dry 15) water dropped in makes a backrun (a pale bloom with a dark, ragged rim); fully dry (dry, or let_dry 30) the next wash glazes over it (blue over yellow = green). Use a big, soft-ish brush and broad zig-zag strokes for a flat wash.
 - Fill (paint bucket): fill x, y fills the connected area around the point with the current color, bounded by everything you see (lines on any visible layer stop it); the paint goes on the current layer, so ink lines on one layer and fills on a layer below work. tolerance 0–1 (default 0.2) lets similar colors in; grow 0–10 px (default 1) tucks the fill under soft line edges; wet: true lays wet paint you can blend into with oils; inside the selection only, if there is one.
 - Selections: select (rect / ellipse box, or lasso points; mode replace / add / subtract / intersect) limits painting, fill and clear to that area; selection action all / none / invert / feather / fill / clear. info shows the selection's bounds.
@@ -1224,8 +1293,10 @@ pub const DESCRIBE: &str = "Oxide is a natural-media painting app (oils & acryli
 - Layer groups: group_layer puts the current layer in a new group; move_layer at a group's edge moves a layer into or out of it (add_layer inside a group joins it); set_group name / opacity (fades the group as one picture) / visible; ungroup keeps the layers. info shows each layer's group.
 - Lock transparency (set_layer lock_transparency: true) = paint only where the layer already has paint: recolor or shade finished shapes without spilling outside them.
 - transform_layer moves, scales, rotates or flips the current layer's paint (fit: \"fit\"/\"fill\" sizes an imported image to the canvas).
+- crop cuts the whole painting down to a box (x0, y0, x1, y1) or to the selection's box (selection: true): every layer keeps just that part and the canvas becomes that size (one undo step).
 - Reference photos: import_image with reference: true puts the photo on a locked tracing layer and adds a layer above to paint on. Every stroke then takes its color from the photo where the stroke starts (so place each stroke's first point on the color you want). pick_color with from: \"reference\" reads the photo's exact color. Hide the tracing layer (set_layer visible: false) to judge your painting on its own; tracing still works while hidden.
 - Mixing palette (640×400): palette_add_swatch, stroke with target \"palette\", palette_pick, palette_notes, snapshot target \"palette\".
+- The user's saved palettes: list_palettes gives their saved mixing palettes (name + notes) and their color groups (named sets of hex colors from the Color panel). load_palette name: \"<name>\" makes a saved mixing palette the current one (then snapshot target \"palette\" and palette_pick); use color group hexes directly with set_color, set_multicolor or palette_add_swatch. Prefer the user's own palettes when they ask for \"my colors\".
 - Every change is one undo step (undo / redo). Use snapshot to SEE the result before deciding the next strokes.
 - open also imports .reb paintings (layers, wet paint, thickness); save the result as .oxide.
 - Save as .oxide (keeps layers, wet paint, palette); export to png/jpeg/bmp/tiff/webp/psd.";
@@ -1237,6 +1308,20 @@ mod tests {
     fn run(s: &mut Session, json: &str) -> Output {
         let command: Command = serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"));
         s.execute(command).unwrap_or_else(|e| panic!("{json}: {e}"))
+    }
+
+    #[test]
+    fn crop_command() {
+        let mut s = Session::new(Document::new(300, 200, Color::WHITE));
+        assert!(s.execute(serde_json::from_str(r#"{"command": "crop"}"#).unwrap()).is_err(), "needs a box");
+        assert!(s.execute(serde_json::from_str(r#"{"command": "crop", "selection": true}"#).unwrap()).is_err(), "nothing selected");
+        run(&mut s, r#"{"command": "crop", "x0": 250, "y0": 20, "x1": 50, "y1": 500}"#);
+        assert_eq!((s.document.width(), s.document.height()), (200, 180), "corners in any order, clamped");
+        run(&mut s, r#"{"command": "select", "x0": 10, "y0": 10, "x1": 110, "y1": 60}"#);
+        run(&mut s, r#"{"command": "crop", "selection": true}"#);
+        assert_eq!((s.document.width(), s.document.height()), (100, 50));
+        run(&mut s, r#"{"command": "undo"}"#);
+        assert_eq!((s.document.width(), s.document.height()), (200, 180));
     }
 
     #[test]
@@ -1423,6 +1508,48 @@ mod tests {
         assert!(c.contains("#00FF00"), "fitted image covers the middle: {c}");
         run(&mut s, r##"{"command": "transform_layer", "move_x": 30}"##);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn import_layers_from_another_painting() {
+        let dir = std::env::temp_dir().join(format!("oxide-import-layers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other.oxide");
+        let mut src = Document::new(40, 20, Color::WHITE);
+        src.rename_layer(0, "Sky".into());
+        src.add_layer();
+        src.rename_layer(1, "Trees".into());
+        src.save(BufWriter::new(File::create(&other).unwrap())).unwrap();
+
+        let mut s = Session::new(Document::new(40, 20, Color::WHITE));
+        let Output::Json(layers) = run(&mut s, &serde_json::json!({"command": "import_layers", "path": other, "names": ["trees"]}).to_string()) else {
+            panic!()
+        };
+        let names: Vec<&str> = layers.as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Layer 1", "Trees"]);
+        run(&mut s, &serde_json::json!({"command": "import_layers", "path": other}).to_string());
+        assert_eq!(s.document.layers().len(), 4, "all of them");
+        let bad = serde_json::from_value(serde_json::json!({"command": "import_layers", "path": other, "names": ["Clouds"]})).unwrap();
+        assert!(s.execute(bad).unwrap_err().contains("Sky, Trees"), "lists what's there");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn twist_turns_the_tip() {
+        // A flat ink tip, wide sideways and thin up and down, dragged sideways:
+        // a thin line. Twisted 90° it stands up, so the line is tall.
+        let paint = |twist: f32| {
+            let mut s = Session::new(Document::new(300, 60, Color::WHITE));
+            run(&mut s, r##"{"command": "set_tool", "tool": "ink"}"##);
+            run(&mut s, r##"{"command": "set_brush", "size": 24, "roundness": 0.15, "angle": 0}"##);
+            let stroke = json!({"command": "stroke", "points": [[20, 30, 1, twist], [280, 30, 1, twist]]});
+            run(&mut s, &stroke.to_string());
+            let Output::Text(above) = run(&mut s, r##"{"command": "pick_color", "x": 150, "y": 22}"##) else { panic!() };
+            above
+        };
+        let (flat, twisted) = (paint(0.0), paint(90.0));
+        assert!(flat.contains("#FFFFFF"), "untwisted: thin line, paper above it ({flat})");
+        assert!(!twisted.contains("#FFFFFF"), "twisted: the tip stands up and paints above the line ({twisted})");
     }
 
     #[test]

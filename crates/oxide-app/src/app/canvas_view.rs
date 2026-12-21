@@ -66,7 +66,8 @@ impl OxideApp {
         // ⌘-drag on the canvas: left/right = size, up/down = loading (no painting).
         let command_down = ui.input(|i| i.modifiers.command);
         let mut adjusting = None;
-        let transforming = self.transform.is_some();
+        // Transform or Crop has the pointer (no painting).
+        let transforming = self.transform.is_some() || self.crop.is_some();
         if command_down
             && primary_down
             && self.stroke.is_none()
@@ -113,6 +114,7 @@ impl OxideApp {
                         pressure: crate::pen::apply_curve(raw, self.app_settings.pressure_curve),
                         tilt: Some(crate::pen::adjust_tilt(pen.tilt, self.app_settings.invert_tilt, self.app_settings.tilt_offset)),
                         rotation: Some(crate::pen::adjust_rotation(pen.rotation, self.app_settings.invert_rotation)),
+                        twist: 0.0,
                     }
                 } else {
                     // A mouse has no pressure: use the Pressure slider.
@@ -139,6 +141,8 @@ impl OxideApp {
                             self.pick_color(c);
                         }
                     }
+                    // Shift: a straight line (painted when the button comes up).
+                    _ if !blocked && self.wants_line(ui) => self.line_drag_to(ui, point, pos),
                     _ if !blocked => {
                         let erasing = self.state().erases(self.tool);
                         let mode = if erasing { DabMode::Erase } else { DabMode::Paint };
@@ -198,6 +202,7 @@ impl OxideApp {
             }
             None => {
                 self.fill_down = false;
+                self.line_release();
                 if let Some(mut stroke) = self.stroke.take() {
                     // Swap the preview for the real ending: the lift-off taper.
                     let brush = self.stroke_brush();
@@ -217,29 +222,7 @@ impl OxideApp {
                             }
                         }
                     }
-                    stroke.finish(self.document.active_canvas(), &brush);
-                    // Watercolor: the stroke's water settles (one undo step with the stroke).
-                    let debug_water = std::env::var_os("OXIDE_DEBUG_WATER").is_some();
-                    if self.state().settles(self.tool) {
-                        let settle = self.state().water_settle();
-                        let started = std::time::Instant::now();
-                        let report = self.document.settle_watercolor(settle);
-                        if debug_water {
-                            eprintln!("[water] settled in {:.1} ms: {report}", started.elapsed().as_secs_f32() * 1000.0);
-                        }
-                    } else if debug_water {
-                        let mode = if self.tool.is_watercolor() { format!("{:?}", self.state().water_mode) } else { String::new() };
-                        eprintln!("[water] not settled: tool {} {mode}, radius {:.0}", self.tool.label(), self.state().shape.radius);
-                    }
-                    // A dirty brush keeps the paint it picked up for the next stroke.
-                    if self.tool.is_wet_medium() && self.dirty_brush {
-                        self.carried_color = stroke.carried_color();
-                    }
-                    // Pen up: record the whole stroke as one undo step.
-                    self.document.end_stroke();
-                    if let Some(r) = &mut self.recorder {
-                        r.end_stroke();
-                    }
+                    self.finish_stroke(stroke, &brush);
                 } else if self.tool == Tool::Picker && response.drag_stopped() {
                     self.remember_color(self.color);
                     // Picked with the Pick button: back to the tool you had.
@@ -252,8 +235,11 @@ impl OxideApp {
             }
         }
 
-        if transforming {
+        if self.transform.is_some() {
             self.transform_canvas_input(ui, &response, &xf, space_down || r_down);
+        }
+        if self.crop.is_some() {
+            self.crop_canvas_input(ui, &response, &xf, space_down || r_down);
         }
         self.hatch_update(ui.ctx());
         self.upload_changes();
@@ -301,16 +287,47 @@ impl OxideApp {
             painter.line_segment([brush_pos, pen_pos], LineStroke::new(1.0, Color32::from_white_alpha(140)));
             painter.circle_filled(brush_pos, 2.5, Color32::from_white_alpha(200));
         }
+        self.draw_line_guide(&painter, &xf);
         self.draw_selection(&painter, &xf);
         self.draw_hatch_rails(&painter, &xf);
         if transforming {
             let hover = response.hover_pos().filter(|_| !space_down && !r_down);
             self.transform_overlay(ui, &painter, &xf, hover);
+            self.crop_overlay(ui, &painter, &xf, hover);
         }
     }
 
+    /// Pen up: the stroke's held-back dabs, watercolor settling, the dirty
+    /// tip, and one undo step (freehand strokes and straight lines alike).
+    pub(super) fn finish_stroke(&mut self, mut stroke: Stroke, brush: &Brush) {
+        stroke.finish(self.document.active_canvas(), brush);
+        // Watercolor: the stroke's water settles (one undo step with the stroke).
+        let debug_water = std::env::var_os("OXIDE_DEBUG_WATER").is_some();
+        if self.state().settles(self.tool) {
+            let settle = self.state().water_settle();
+            let started = std::time::Instant::now();
+            let report = self.document.settle_watercolor(settle);
+            if debug_water {
+                eprintln!("[water] settled in {:.1} ms: {report}", started.elapsed().as_secs_f32() * 1000.0);
+            }
+        } else if debug_water {
+            let mode = if self.tool.is_watercolor() { format!("{:?}", self.state().water_mode) } else { String::new() };
+            eprintln!("[water] not settled: tool {} {mode}, radius {:.0}", self.tool.label(), self.state().shape.radius);
+        }
+        // A dirty brush keeps the paint it picked up for the next stroke.
+        if self.tool.is_wet_medium() && self.dirty_brush {
+            self.carried_color = stroke.carried_color();
+        }
+        // Pen up: record the whole stroke as one undo step.
+        self.document.end_stroke();
+        if let Some(r) = &mut self.recorder {
+            r.end_stroke();
+        }
+        self.last_stroke_end = Some(stroke.end());
+    }
+
     /// The brush the current tool actually paints with.
-    fn stroke_brush(&self) -> Brush {
+    pub(super) fn stroke_brush(&self) -> Brush {
         self.current_brush()
     }
 

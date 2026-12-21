@@ -100,6 +100,13 @@ pub struct Flow {
 /// loaded stroke).
 pub const MAX_RELIEF: f32 = 2.0;
 
+/// How many times its own thickness (`ReliefDab::build`) a plowing brush can
+/// pile wet paint up to, stroke after stroke. The push adds more than the
+/// plow scrapes, so without a limit any thickness at all, however small,
+/// grew to the ceiling. At 15 the thickest oil paint (`OIL_THICKNESS_MAX`
+/// 0.13) can still pile up to about the ceiling.
+pub const PILE_UP: f32 = 15.0;
+
 /// A layer's full contents: dry paint, wet paint (premultiplied RGBA) and
 /// relief (paint thickness), whole-canvas or for one region.
 #[derive(Clone, Debug, Default)]
@@ -137,7 +144,8 @@ pub struct ReliefDab {
     /// How hard the brush plows through *wet* thick paint: it scrapes paint
     /// from under its middle (0 = glides over it)...
     pub plow: f32,
-    /// ...and shoves this much up into ridges along its sides.
+    /// ...and shoves this much up into ridges along its sides (no higher
+    /// than `PILE_UP` × `build`, see there).
     pub push: f32,
     /// A knife: fresh paint is flat-topped (no grooves) with a crisp edge.
     pub flat: bool,
@@ -540,6 +548,35 @@ impl Canvas {
         self.mark_dirty(region);
     }
 
+    /// A new layer holding just `region` of this one (region-sized), with the
+    /// same paper and lock-transparency setting. Used to crop a painting.
+    pub fn cropped(&self, region: Region) -> Canvas {
+        let (width, height) = (region.width(), region.height());
+        let b = self.read_region(region);
+        let mut canvas = Canvas {
+            width,
+            height,
+            dry: b.dry,
+            wet: b.wet,
+            relief: b.relief,
+            wet_relief: b.wet_relief,
+            water: b.water,
+            has_water: false,
+            has_relief: false,
+            wet_count: 0,
+            dirty: None,
+            changed: None,
+            surface: self.surface.clone(),
+            preserve_alpha: self.preserve_alpha,
+            clip: None,
+        };
+        canvas.has_water = canvas.water.iter().any(|&w| w > 0.0);
+        canvas.has_relief = canvas.relief.iter().any(|&h| h > 0.0);
+        canvas.recount_wet();
+        canvas.mark_dirty(canvas.bounds());
+        canvas
+    }
+
     /// Copy everything in `region` out, row by row.
     pub fn read_region(&self, region: Region) -> Buffers {
         Buffers {
@@ -842,11 +879,19 @@ impl DabPixels<'_> {
                 let mut dry_h = (relief[i] - wet_relief[i]).max(0.0);
                 let mut h = wet_relief[i];
                 let c = coverage.clamp(0.0, 1.0);
+                let start = dry_h + h;
                 if r.plow > 0.0 {
+                    let before = h;
                     // Plowing: scrape wet paint from under the brush's middle...
                     h -= h * (r.plow * strength).min(1.0);
-                    // ...and shove it up along the brush's edges.
-                    h += r.push * r.plow * 4.0 * c * (1.0 - c);
+                    // ...and shove it up along the brush's edges, at most to
+                    // PILE_UP × the thickness this brush lays down here
+                    // (shaped like its fresh paint, so bristle grooves stay
+                    // lower). Without a limit, a trace of thickness grew dab
+                    // by dab up to the ceiling.
+                    let ridge = r.push * r.plow * 4.0 * c * (1.0 - c);
+                    let limit = before.max(PILE_UP * r.build * c.sqrt());
+                    h = (h + ridge).min(limit).max(h);
                 }
                 if r.smear > 0.0 {
                     h += (r.smear_to - h) * (r.smear * strength).min(1.0);
@@ -870,6 +915,9 @@ impl DabPixels<'_> {
                     h *= 1.0 - k;
                     dry_h *= 1.0 - k;
                 }
+                // Near the ceiling paint piles up ever more slowly instead of
+                // being cut off flat (a hard cap leaves a smooth plateau).
+                let h = soft_ceiling(start, dry_h + h.max(0.0)) - dry_h;
                 let h = h.clamp(0.0, (MAX_RELIEF - dry_h).max(0.0));
                 wet_relief[i] = h;
                 relief[i] = dry_h + h;
@@ -964,6 +1012,24 @@ impl Canvas {
         let color = crate::spectral::mix_many(&samples).unwrap_or([0.0; 3]);
         (color, alpha)
     }
+}
+
+/// How far paint piles up from `before` to a wanted `after` (total relief).
+/// Lowering, and building below a knee, are as asked; above the knee each
+/// new bit of paint adds less, easing toward [`MAX_RELIEF`] without ever
+/// reaching it, so thick paint keeps its ridges and grooves instead of
+/// being cut flat at the ceiling.
+fn soft_ceiling(before: f32, after: f32) -> f32 {
+    const KNEE: f32 = 0.6 * MAX_RELIEF;
+    if after <= before || after <= KNEE {
+        return after;
+    }
+    let base = before.max(KNEE);
+    let room = MAX_RELIEF - base;
+    if room <= 0.0 {
+        return before.max(base);
+    }
+    base + room * (1.0 - (-(after - base) / (MAX_RELIEF - KNEE)).exp())
 }
 
 fn read_rows<T: Copy>(buffer: &[T], width: usize, region: Region) -> Vec<T> {

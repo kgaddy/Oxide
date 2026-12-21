@@ -689,6 +689,7 @@ impl OxideApp {
         ui.add_space(6.0);
         ui.label("Pigments");
         self.pigment_swatches(ui);
+        self.color_groups(ui);
         self.recent_swatches(ui);
         if self.mix_key {
             ui.colored_label(ui.visuals().warn_fg_color, "Mix Color: picked colors mix into the current one");
@@ -797,7 +798,7 @@ impl OxideApp {
     }
 
     /// Paint with a clicked swatch.
-    fn swatch_clicked(&mut self, color: Option<Color>) {
+    pub(super) fn swatch_clicked(&mut self, color: Option<Color>) {
         let Some(color) = color else { return };
         self.pick_color(color);
         if !self.tool.paints() {
@@ -895,7 +896,7 @@ impl OxideApp {
 }
 
 /// A small clickable color square.
-fn swatch(ui: &mut egui::Ui, color: Color) -> egui::Response {
+pub(super) fn swatch(ui: &mut egui::Ui, color: Color) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
     let stroke = if response.hovered() { LineStroke::new(2.0, ui.visuals().text_color()) } else { LineStroke::new(1.0, crate::theme::outline(ui)) };
     ui.painter().rect_filled(rect, 2.0, to_color32(color));

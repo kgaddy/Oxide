@@ -35,7 +35,8 @@ pub(crate) enum Edit {
         index: usize,
         layer: Layer,
     },
-    /// The layer at `from` moved to `to`.
+    /// The layer at `from` was taken out and put back in at `to` (the
+    /// layers in between shift by one).
     MoveLayer {
         from: usize,
         to: usize,
@@ -110,6 +111,15 @@ pub(crate) enum Edit {
         layer: usize,
         flags: LayerFlagSet,
     },
+    /// The painting was cropped (or the crop undone): its size, every layer and
+    /// the selection changed at once. Holds the *other* size, layers and
+    /// selection; flipping swaps them in.
+    Resize {
+        width: usize,
+        height: usize,
+        layers: Vec<Layer>,
+        selection: Option<std::sync::Arc<Vec<f32>>>,
+    },
     /// Several edits done as one step (e.g. Merge Down). Undone in reverse order.
     Batch {
         edits: Vec<Edit>,
@@ -137,6 +147,9 @@ impl Edit {
             Edit::LayerMask { other, .. } => other.as_ref().map_or(0, |m| m.data.len() * 4),
             Edit::MaskPixels { before, after, .. } => (before.len() + after.len()) * 4,
             Edit::RemoveLayer { layer, .. } => layer.canvas.dry_pixels().len() * (2 * PIXEL + 4),
+            Edit::Resize { layers, .. } => {
+                layers.iter().map(|l| l.canvas.dry_pixels().len() * (2 * PIXEL + 12) + l.mask.as_ref().map_or(0, |m| m.data.len() * 4)).sum()
+            }
             _ => 64,
         }
     }
@@ -161,6 +174,7 @@ impl Edit {
             Edit::Paper { .. } => "Paper color",
             Edit::Surface { .. } => "Paper texture",
             Edit::LayerFlags { .. } => "Layer lock",
+            Edit::Resize { .. } => "Crop",
             Edit::Batch { label, .. } => label,
         }
     }

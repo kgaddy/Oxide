@@ -123,6 +123,8 @@ pub struct AppSettings {
     pub last_new_artwork: Option<NewArtworkChoice>,
     /// Paper colors you added in Select Canvas.
     pub custom_paper_colors: Vec<[f32; 3]>,
+    /// Named groups of color swatches you made in the Color panel.
+    pub color_groups: Vec<ColorGroup>,
     /// Pen pressure curve: below 1 = soft (light touches count for more),
     /// above 1 = firm.
     pub pressure_curve: f32,
@@ -171,6 +173,15 @@ pub struct AppSettings {
 fn known_quick_items<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, Vec<QuickItem>>, D::Error> {
     let raw = std::collections::BTreeMap::<String, Vec<toml::Value>>::deserialize(d)?;
     Ok(raw.into_iter().map(|(tool, items)| (tool, items.into_iter().filter_map(|v| v.try_into().ok()).collect())).collect())
+}
+
+/// A named group of color swatches (Color panel), e.g. "Skin tones".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColorGroup {
+    pub name: String,
+    /// RGB, 0..=1.
+    #[serde(default)]
+    pub colors: Vec<[f32; 3]>,
 }
 
 /// A tool's starting values: its brush and medium settings.
@@ -289,6 +300,7 @@ impl Default for AppSettings {
             custom_sizes: Vec::new(),
             last_new_artwork: None,
             custom_paper_colors: Vec::new(),
+            color_groups: Vec::new(),
             pressure_curve: 0.6,
             last_folders: std::collections::BTreeMap::new(),
             export: crate::export::ExportOptions::default(),
@@ -434,7 +446,8 @@ impl AppSettings {
 }
 
 fn settings_path() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("Oxide").join("settings.toml"))
+    // Shared with the command layer, which reads the color groups for AI agents.
+    oxide_commands::user_palettes::settings_path()
 }
 
 /// Common print sizes (portrait). Includes standard artist canvas-board sizes.

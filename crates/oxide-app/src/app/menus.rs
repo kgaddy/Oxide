@@ -62,11 +62,16 @@ pub const OTHER_SHORTCUTS: &[(&str, &str)] = &[
     ("Oils paint modes", "1 Paint · 2 Paint & Mix · 3 Paint & Blend · 4 Blend · 5 Erase"),
     ("Blend / Erase", "V Blend · A Erase (tap = switch, hold = only while held)"),
     ("Brush size", "[ smaller · ] bigger · ⌘-drag on the canvas: drag sideways for size, up and down for loading"),
+    ("Straight lines", "hold Shift and drag with any brush · Shift+click = a line from where the last stroke ended · add ⌥ to snap to 15°"),
     ("View", "R-drag rotate · Shift+F flip · G greyscale · 0 = 100% · . = fit"),
     ("Pan and zoom", "Space+drag or middle-drag to pan · pinch or ⌘+scroll to zoom"),
     ("Layers", "/ lock transparency"),
     ("Select tool (L)", "drag: rectangle / ellipse / lasso · Shift add · ⌥ subtract · Shift+⌥ overlap · click to deselect · ⌫ clears what's selected"),
     ("Mix Color", "hold X and pick a color (swatch, canvas with the Picker, palette, reference image): it mixes into the current color like paint"),
+    (
+        "Crop (⌥⌘C)",
+        "drag inside = move · handles = resize (Shift = keep proportions) · drag outside = new box · arrows nudge · Enter or double-click = crop · Esc cancel",
+    ),
     ("Transform (⌘T)", "drag inside = move · handles = scale (Shift = free) · outside = rotate (Shift = 15°) · arrows nudge · Enter apply · Esc cancel"),
     ("Pick a color", "hold ⌥ and click the canvas with any tool (not Select) · the Pick button by the color · the Picker tool (I)"),
     ("Reference image", "scroll = zoom · drag = pan · double-click = fit · ⌥-click (or Picker) = pick a color"),
@@ -97,6 +102,7 @@ impl OxideApp {
                     item("Save Iteration", SaveIteration),
                     Entry::Separator,
                     item("Import Image as Layer…", ImportImage),
+                    item("Import Layers from Painting…", ImportLayers),
                     item("Import Script as Layer…", ImportScript),
                     item("Import Brushes…", ImportBrushes),
                     item("Open Reference Image…", OpenReference),
@@ -143,6 +149,13 @@ impl OxideApp {
                     check("Greyscale", Greyscale, self.texture.greyscale(), true),
                     Entry::Separator,
                     Entry::Submenu { label: "Theme", entries: self.theme_entries() },
+                ],
+            },
+            Menu {
+                title: "Image",
+                entries: vec![
+                    item_if(if self.crop.is_some() { "Apply Crop" } else { "Crop…" }, Crop, free),
+                    item_if("Crop to Selection", CropToSelection, free && self.crop.is_none() && doc.selection().is_some()),
                 ],
             },
             Menu {

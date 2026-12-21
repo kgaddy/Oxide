@@ -97,6 +97,10 @@ impl OxideApp {
         let mut toggle_group_open = None;
         let mut toggle_group_visible = None;
         let mut rename = None;
+        let mut rename_group = None;
+        if self.renaming_group_row.as_ref().is_some_and(|r| self.document.group_span(r.0).is_none()) {
+            self.renaming_group_row = None;
+        }
         if self.renaming_row.as_ref().is_some_and(|r| r.0 >= self.document.layers().len()) {
             self.renaming_row = None;
         }
@@ -104,6 +108,17 @@ impl OxideApp {
         // Show the top layer first, like every paint app. A group's layers
         // sit together, under a header row for the group.
         let count = self.document.layers().len();
+        let stale = match self.layer_drag {
+            Some(Dragging::Layer(i)) => i >= count,
+            Some(Dragging::Group(id)) => self.document.group_span(id).is_none(),
+            None => false,
+        };
+        if stale {
+            self.layer_drag = None;
+        }
+        // Where each row is, for dropping a dragged layer.
+        let mut rows: Vec<(egui::Rect, DropRow)> = Vec::new();
+        let mut drag_started = None;
         let mut current_group: Option<u32> = None;
         for i in (0..count).rev() {
             let layer = &self.document.layers()[i];
@@ -113,7 +128,7 @@ impl OxideApp {
                 if let Some(group) = layer.group.and_then(|id| self.document.group(id)) {
                     let members = self.document.layers().iter().filter(|l| l.group == Some(group.id)).count();
                     let holds_active = self.document.layers()[self.document.active_index()].group == Some(group.id);
-                    ui.horizontal(|ui| {
+                    let header = ui.horizontal(|ui| {
                         if eye_button(ui, group.visible).on_hover_text("Show/hide the group").clicked() {
                             toggle_group_visible = Some((group.id, !group.visible));
                         }
@@ -121,20 +136,65 @@ impl OxideApp {
                         if ui.add(egui::Button::new(arrow).frame(false)).on_hover_text("Open/close the group").clicked() {
                             toggle_group_open = Some((group.id, !group.open));
                         }
+                        // Renaming in place: Enter or clicking away keeps it, Esc doesn't.
+                        if let Some((_, text, focused)) = self.renaming_group_row.as_mut().filter(|r| r.0 == group.id) {
+                            ui.label("📁");
+                            let response = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
+                            if !*focused {
+                                response.request_focus();
+                                // Select it all, so typing replaces "Group 1".
+                                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+                                    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+                                    state.cursor.set_char_range(Some(all));
+                                    state.store(ui.ctx(), response.id);
+                                    // (The text box keeps its state from its first frame on.)
+                                    *focused = true;
+                                }
+                            } else if response.lost_focus() {
+                                let keep = !ui.input(|inp| inp.key_pressed(egui::Key::Escape));
+                                rename_group = Some((group.id, keep.then(|| text.trim().to_string()).filter(|t| !t.is_empty())));
+                            }
+                            return;
+                        }
                         let text = egui::RichText::new(format!("📁 {}  ({members})", group.name)).strong();
-                        let text = if group.visible { text } else { text.weak() };
+                        let dragged = self.layer_drag == Some(Dragging::Group(group.id));
+                        let text = if group.visible && !dragged { text } else { text.weak() };
                         let row = egui::Button::new(text).selected(holds_active && !group.open).min_size(Vec2::new(ui.available_width(), 0.0));
-                        if ui.add(row).on_hover_text("Select the group's top layer (group settings show below)").clicked() {
+                        // Drag the header to move the whole group.
+                        let response = ui
+                            .add(row)
+                            .interact(egui::Sense::drag())
+                            .on_hover_text("Drag to move the group · Click to select its top layer · Double-click to rename");
+                        if response.drag_started() {
+                            drag_started = Some(Dragging::Group(group.id));
+                        }
+                        if response.hovered() && self.layer_drag.is_none() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                        if response.clicked() {
                             select = Some(i);
                         }
+                        let mut start_rename = response.double_clicked();
+                        response.context_menu(|ui| {
+                            if ui.button("Rename group…").clicked() {
+                                start_rename = true;
+                                ui.close();
+                            }
+                        });
+                        if start_rename {
+                            select = Some(i);
+                            self.renaming_group_row = Some((group.id, group.name.clone(), false));
+                        }
                     });
+                    rows.push((header.response.rect, DropRow::Group { id: group.id, top: i }));
                 }
             }
             // Layers of a closed group are hidden in the list.
             if layer.group.and_then(|id| self.document.group(id)).is_some_and(|g| !g.open) {
                 continue;
             }
-            ui.horizontal(|ui| {
+            let dragged = self.layer_drag == Some(Dragging::Layer(i));
+            let line = ui.horizontal(|ui| {
                 if layer.group.is_some() {
                     ui.add_space(14.0); // indent group members
                 }
@@ -157,7 +217,7 @@ impl OxideApp {
                 if layer.blend != oxide_engine::BlendMode::Normal {
                     label.push_str(&format!("  · {}", layer.blend.label()));
                 }
-                let name = if layer.visible { egui::RichText::new(label) } else { egui::RichText::new(label).weak() };
+                let name = if layer.visible && !dragged { egui::RichText::new(label) } else { egui::RichText::new(label).weak() };
                 // Renaming in place: Enter or clicking away keeps it, Esc doesn't.
                 if let Some((_, text, focused)) = self.renaming_row.as_mut().filter(|r| r.0 == i) {
                     let response = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
@@ -171,7 +231,14 @@ impl OxideApp {
                     return;
                 }
                 let row = egui::Button::new(name).selected(active).min_size(Vec2::new(ui.available_width(), 0.0));
-                let response = ui.add(row).on_hover_text("Double-click to rename");
+                // Drag a row to move the layer up or down, or into or out of a group.
+                let response = ui.add(row).interact(egui::Sense::drag()).on_hover_text("Drag to move · Double-click to rename");
+                if response.drag_started() {
+                    drag_started = Some(Dragging::Layer(i));
+                }
+                if response.hovered() && self.layer_drag.is_none() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
                 if response.clicked() {
                     select = Some(i);
                 }
@@ -187,17 +254,71 @@ impl OxideApp {
                     self.renaming_row = Some((i, layer.name.clone(), false));
                 }
             });
+            rows.push((line.response.rect, DropRow::Layer(i)));
         }
 
         // The paper is always at the bottom (its settings are in the Paper panel).
-        ui.horizontal(|ui| {
+        let paper = ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(24.0, 16.0), egui::Sense::hover());
             ui.painter().rect_filled(rect, 2.0, to_color32(self.document.paper()));
             ui.weak(format!("Paper: {}", self.document.surface().settings().kind.label()));
         });
+        rows.push((paper.response.rect, DropRow::Paper));
+
+        let mut drop = None;
+        if let Some(d) = drag_started {
+            self.layer_drag = Some(d);
+            self.renaming_row = None;
+            self.renaming_group_row = None;
+        }
+        if let Some(dragging) = self.layer_drag {
+            let (pointer, released, cancel) =
+                ui.input(|inp| (inp.pointer.interact_pos(), !inp.pointer.primary_down(), inp.key_pressed(egui::Key::Escape)));
+            // Dropped away from the list (or Esc): nothing moves.
+            let (left, right) = (rows[0].0.left() - 40.0, rows[0].0.right() + 40.0);
+            let target = pointer
+                .filter(|p| (left..=right).contains(&p.x) && !cancel)
+                .and_then(|p| match dragging {
+                    Dragging::Layer(_) => drop_target(&rows, p.y, self.document.layers()),
+                    Dragging::Group(id) => group_drop_target(&rows, p.y, self.document.layers(), id),
+                });
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some(t) = &target {
+                // A line where the layer will land (indented when it goes into a group).
+                let left = rows[0].0.left() + if t.group.is_some() { 14.0 } else { 0.0 };
+                let right = rows[0].0.right();
+                let stroke = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
+                ui.painter().hline(left..=right, t.line_y, stroke);
+            }
+            if released || cancel {
+                self.layer_drag = None;
+                if let Some(t) = target {
+                    drop = Some((dragging, t));
+                }
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
 
         if let Some(i) = select {
             self.document.set_active(i);
+        }
+        match drop {
+            Some((Dragging::Layer(from), t)) => {
+                // `slot` counts positions before the layer is taken out.
+                let to = if t.slot > from { t.slot - 1 } else { t.slot };
+                self.document.move_layer_to(from, to, t.group);
+            }
+            Some((Dragging::Group(id), t)) => {
+                self.document.move_group_to(id, t.slot);
+            }
+            None => {}
+        }
+        if let Some((id, name)) = rename_group {
+            self.renaming_group_row = None;
+            if let Some(name) = name {
+                self.document.rename_group(id, name);
+            }
         }
         if let Some((i, name)) = rename {
             self.renaming_row = None;
@@ -246,7 +367,7 @@ impl OxideApp {
             let in_group = self.document.layers()[active].group.is_some();
             if ui
                 .add_enabled(!in_group, egui::Button::new("Group"))
-                .on_hover_text("Put this layer in a new group (⌥⌘G). Move other layers into it with ⏶/⏷.")
+                .on_hover_text("Put this layer in a new group (⌥⌘G). Drag other layers into it, or move them in with ⏶/⏷.")
                 .clicked()
             {
                 self.run(Command::GroupLayer, ui.ctx());
@@ -390,4 +511,122 @@ fn eye_button(ui: &mut egui::Ui, visible: bool) -> egui::Response {
         ui.painter().line_segment([r.left_bottom(), r.right_top()], egui::Stroke::new(1.5, color));
     }
     response
+}
+
+/// What's being dragged in the Layers panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Dragging {
+    /// A layer, by index.
+    Layer(usize),
+    /// A whole group (by its header), by id.
+    Group(u32),
+}
+
+/// A row in the Layers panel list, for dropping a dragged layer on.
+#[derive(Clone, Copy)]
+enum DropRow {
+    /// A group's header; `top` is its top layer.
+    Group { id: u32, top: usize },
+    Layer(usize),
+    Paper,
+}
+
+/// Where a dragged layer lands: `slot` is the index it goes in at, counted
+/// before it is taken out of its old place; `group` is the group it ends up
+/// in; `line_y` is where to draw the drop line.
+struct DropTarget {
+    slot: usize,
+    group: Option<u32>,
+    line_y: f32,
+}
+
+/// The drop spot for a pointer at height `y` over the list (top layer first).
+/// The top half of a layer's row drops above it, the bottom half below it,
+/// both in that layer's group. A group's header: the top half drops above
+/// the group, the bottom half into it, at its top. The paper row drops at
+/// the bottom, outside any group. So every spot is reachable and groups stay
+/// together.
+fn drop_target(rows: &[(egui::Rect, DropRow)], y: f32, layers: &[oxide_engine::Layer]) -> Option<DropTarget> {
+    let first = rows.first()?.0;
+    let last = rows.last()?.0;
+    // Above the list counts as the top row; below it as the paper.
+    let (rect, row) = if y < first.top() {
+        rows[0]
+    } else if y > last.bottom() {
+        *rows.last()?
+    } else {
+        // (Rows have a small gap between them: take the nearest.)
+        *rows.iter().min_by(|a, b| dist(a.0, y).total_cmp(&dist(b.0, y)))?
+    };
+    let upper = y < rect.center().y;
+    Some(match row {
+        DropRow::Layer(j) => {
+            let group = layers[j].group;
+            if upper {
+                DropTarget { slot: j + 1, group, line_y: rect.top() }
+            } else {
+                DropTarget { slot: j, group, line_y: rect.bottom() }
+            }
+        }
+        DropRow::Group { id, top } => {
+            if upper {
+                DropTarget { slot: top + 1, group: None, line_y: rect.top() }
+            } else {
+                DropTarget { slot: top + 1, group: Some(id), line_y: rect.bottom() }
+            }
+        }
+        DropRow::Paper => DropTarget { slot: 0, group: None, line_y: rect.top() },
+    })
+}
+
+/// The drop spot for a dragged group (`dragged`): like a layer, but never
+/// inside another group (one level deep), so over another group (its header
+/// and its shown layers), the top half of it drops above that group and the
+/// bottom half below it. Over the dragged group itself, nothing moves.
+fn group_drop_target(rows: &[(egui::Rect, DropRow)], y: f32, layers: &[oxide_engine::Layer], dragged: u32) -> Option<DropTarget> {
+    let first = rows.first()?.0;
+    let last = rows.last()?.0;
+    let index = if y < first.top() {
+        0
+    } else if y > last.bottom() {
+        rows.len() - 1
+    } else {
+        (0..rows.len()).min_by(|&a, &b| dist(rows[a].0, y).total_cmp(&dist(rows[b].0, y)))?
+    };
+    let (rect, row) = rows[index];
+    let group_of = |row: DropRow| match row {
+        DropRow::Group { id, .. } => Some(id),
+        DropRow::Layer(j) => layers[j].group,
+        DropRow::Paper => None,
+    };
+    let Some(g) = group_of(row) else {
+        let upper = y < rect.center().y;
+        return Some(match row {
+            DropRow::Layer(j) if upper => DropTarget { slot: j + 1, group: None, line_y: rect.top() },
+            DropRow::Layer(j) => DropTarget { slot: j, group: None, line_y: rect.bottom() },
+            _ => DropTarget { slot: 0, group: None, line_y: rect.top() },
+        });
+    };
+    if g == dragged {
+        return None;
+    }
+    // The other group's rows, header to last shown layer.
+    let span: Vec<usize> = (0..rows.len()).filter(|&r| group_of(rows[r].1) == Some(g)).collect();
+    let (top_row, bottom_row) = (rows[*span.first()?].0, rows[*span.last()?].0);
+    let (lo, hi) = (layers.iter().position(|l| l.group == Some(g))?, layers.iter().rposition(|l| l.group == Some(g))?);
+    Some(if y < (top_row.top() + bottom_row.bottom()) / 2.0 {
+        DropTarget { slot: hi + 1, group: None, line_y: top_row.top() }
+    } else {
+        DropTarget { slot: lo, group: None, line_y: bottom_row.bottom() }
+    })
+}
+
+fn dist(rect: egui::Rect, y: f32) -> f32 {
+    if y < rect.top() {
+        rect.top() - y
+    } else if y > rect.bottom() {
+        y - rect.bottom()
+    } else {
+        0.0
+    }
 }

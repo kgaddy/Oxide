@@ -36,6 +36,7 @@ pub enum QuickItem {
     RgbSliders,
     Pigments,
     RecentColors,
+    ColorGroups,
     MultiColor,
     MixingPalette,
     // Wet paint.
@@ -64,7 +65,7 @@ impl QuickGroup {
 }
 
 impl QuickItem {
-    pub const ALL: [QuickItem; 26] = [
+    pub const ALL: [QuickItem; 27] = [
         QuickItem::Brush,
         QuickItem::Size,
         QuickItem::Opacity,
@@ -87,6 +88,7 @@ impl QuickItem {
         QuickItem::RgbSliders,
         QuickItem::Pigments,
         QuickItem::RecentColors,
+        QuickItem::ColorGroups,
         QuickItem::MultiColor,
         QuickItem::MixingPalette,
         QuickItem::Dry,
@@ -120,6 +122,7 @@ impl QuickItem {
             QuickItem::RgbSliders => "RGB sliders",
             QuickItem::Pigments => "Pigment swatches",
             QuickItem::RecentColors => "Recent colors",
+            QuickItem::ColorGroups => "Color groups",
             QuickItem::MultiColor => "MultiColored brush",
             QuickItem::MixingPalette => "Mixing Palette button",
             QuickItem::Dry => "Dry & Rewet buttons",
@@ -130,7 +133,7 @@ impl QuickItem {
     pub fn group(self) -> QuickGroup {
         use QuickItem::*;
         match self {
-            Colors | Wheel | RgbSliders | Pigments | RecentColors | MultiColor | MixingPalette => QuickGroup::Color,
+            Colors | Wheel | RgbSliders | Pigments | RecentColors | ColorGroups | MultiColor | MixingPalette => QuickGroup::Color,
             Dry | ShowWet => QuickGroup::WetPaint,
             _ => QuickGroup::Tool,
         }

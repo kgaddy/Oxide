@@ -15,6 +15,7 @@ pub mod script_layer;
 pub mod session;
 pub mod tip_import;
 pub mod tools;
+pub mod user_palettes;
 
 pub use command::Command;
 pub use session::{Output, Session};

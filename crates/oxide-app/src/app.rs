@@ -2,14 +2,17 @@
 
 mod brush_creator;
 mod canvas_view;
+mod color_groups;
 pub use canvas_view::ViewXform;
 mod bench;
+mod crop;
 mod drying;
 mod export_dialog;
 mod files;
 mod fill_tool;
 mod hatch;
 mod help;
+mod import_layers;
 mod layers;
 mod menus;
 mod mixing_palette;
@@ -21,6 +24,7 @@ mod reference_image;
 mod select_canvas;
 mod select_tool;
 mod settings_window;
+mod straight_line;
 mod theming;
 mod transform;
 mod watercolor_preview;
@@ -138,6 +142,8 @@ pub struct OxideApp {
     /// A layer being renamed right in the list (double-click): its index,
     /// the name so far, and whether its text box has been focused yet.
     renaming_row: Option<(usize, String, bool)>,
+    /// The layer or group being dragged in the Layers panel, if any.
+    layer_drag: Option<layers::Dragging>,
     /// The tool to go back to after picking a color: while ⌥ is held over the
     /// canvas (`true`), or after one pick from the Pick button (`false`).
     pick_return: Option<(Tool, bool)>,
@@ -152,6 +158,8 @@ pub struct OxideApp {
     pending: Option<PendingAction>,
     /// "New group…" on a brush: (preset index, name typed so far) while the dialog is open.
     new_group: Option<(usize, String)>,
+    /// The New / Rename color group dialog while it's open.
+    color_group_dialog: Option<color_groups::GroupDialog>,
     /// Set once the user confirmed quitting, so the close isn't intercepted again.
     allow_close: bool,
     status: Option<Status>,
@@ -164,6 +172,7 @@ pub struct OxideApp {
     new_artwork: new_artwork::NewArtwork,
     select_canvas: select_canvas::SelectCanvas,
     export_dialog: export_dialog::ExportDialog,
+    import_layers_dialog: import_layers::ImportLayersDialog,
     mixing_palette: mixing_palette::MixingPalette,
     /// Pressure used when painting with a mouse (pressure-based paint modes need it).
     mouse_pressure: f32,
@@ -176,6 +185,10 @@ pub struct OxideApp {
     adjust_drag: Option<(egui::Pos2, f32, f32)>,
     /// Fill tool: the button is still down from the click that filled (one fill per click).
     fill_down: bool,
+    /// Shift-drag: a straight line being placed.
+    line_drag: Option<straight_line::LineDrag>,
+    /// Where the last brush stroke ended (canvas pixels), for Shift-click lines.
+    last_stroke_end: Option<(f32, f32)>,
     /// The drawing tablet: pressure, tilt, rotation.
     pen: PenInput,
     show_pen_settings: bool,
@@ -191,6 +204,10 @@ pub struct OxideApp {
     brush_search: String,
     /// The group name being edited in the Layers panel.
     renaming_group: Option<String>,
+    /// A group being renamed right on its header in the Layers panel
+    /// (double-click, or just made): its id, the name so far, and whether
+    /// its text box has been focused yet.
+    renaming_group_row: Option<(u32, String, bool)>,
     /// The Select tool: its shape, the selection being dragged, the outline
     /// drawing cache, and the Feather amount.
     select_kind: select_tool::SelectKind,
@@ -219,6 +236,8 @@ pub struct OxideApp {
     stabilizer: crate::smoothing::Stabilizer,
     /// The Transform tool (⌘T), while it's active.
     transform: Option<transform::TransformTool>,
+    /// Crop (⌥⌘C), while it's active.
+    crop: Option<crop::CropTool>,
     /// How long our code took to build the last frames (ms, smoothed), shown
     /// in the status bar so slowdowns are easy to spot.
     frame_ms: f32,
@@ -241,6 +260,8 @@ enum Command {
     SaveAs,
     SaveIteration,
     ImportImage,
+    /// File → Import Layers from Painting: copy chosen layers from another .oxide.
+    ImportLayers,
     /// File → Import Script as Layer: paint an oxide-run .jsonl onto a new layer.
     ImportScript,
     /// File → Import Brushes: Photoshop, Procreate and GIMP brushes, or images, as brush tips.
@@ -271,6 +292,10 @@ enum Command {
     LockTransparency,
     TracingLayer,
     Transform,
+    /// Image → Crop…: a box on the canvas to crop to.
+    Crop,
+    /// Image → Crop to Selection.
+    CropToSelection,
     NewLayer,
     DeleteLayer,
     MoveLayerUp,
@@ -357,7 +382,7 @@ impl Command {
 
 /// Keyboard shortcuts. Order matters: egui ignores *extra* Shift/Alt when
 /// matching, so ⇧⌘S must be checked before ⌘S or it would trigger Save.
-const SHORTCUTS: [(Command, KeyboardShortcut); 41] = [
+const SHORTCUTS: [(Command, KeyboardShortcut); 42] = [
     // View: checked before ⌘0 (Fit), since extra modifiers would otherwise match it.
     (Command::ResetRotation, KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::Num0)),
     // ⇧⌥⌘G before ⌥⌘G.
@@ -380,6 +405,8 @@ const SHORTCUTS: [(Command, KeyboardShortcut); 41] = [
     (Command::MergeDown, KeyboardShortcut::new(Modifiers::COMMAND, Key::E)),
     (Command::DuplicateLayer, KeyboardShortcut::new(Modifiers::COMMAND, Key::J)),
     (Command::Transform, KeyboardShortcut::new(Modifiers::COMMAND, Key::T)),
+    // ⌥⌘C before ⌘C (Copy).
+    (Command::Crop, KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::C)),
     (Command::MultiColor, KeyboardShortcut::new(Modifiers::ALT, Key::M)),
     (Command::SwapColors, KeyboardShortcut::new(Modifiers::COMMAND, Key::Backslash)),
     (Command::ClearLayer, KeyboardShortcut::new(Modifiers::COMMAND, Key::Backspace)),
@@ -456,10 +483,12 @@ impl OxideApp {
             quick_editing: false,
             renaming: None,
             renaming_row: None,
+            layer_drag: None,
             pick_return: None,
             file_path: None,
             pending: None,
             new_group: None,
+            color_group_dialog: None,
             allow_close: false,
             status: theme_problem.map(|text| Status { text, is_error: true }),
             themes,
@@ -468,6 +497,7 @@ impl OxideApp {
             new_artwork,
             select_canvas: select_canvas::SelectCanvas::default(),
             export_dialog: export_dialog::ExportDialog::default(),
+            import_layers_dialog: import_layers::ImportLayersDialog::default(),
             mixing_palette: mixing_palette::MixingPalette::default(),
             frame_ms: 0.0,
             frame_ms_raw: 0.0,
@@ -478,14 +508,18 @@ impl OxideApp {
             last_paint_mode: PaintMode::PaintMix,
             adjust_drag: None,
             fill_down: false,
+            line_drag: None,
+            last_stroke_end: None,
             show_pen_settings: false,
             settings: Default::default(),
             transform: None,
+            crop: None,
             stabilizer: Default::default(),
             show_shortcuts: false,
             help: Default::default(),
             brush_search: String::new(),
             renaming_group: None,
+            renaming_group_row: None,
             select_kind: Default::default(),
             select_drag: None,
             selection_outline: Default::default(),
@@ -665,6 +699,15 @@ impl OxideApp {
 
     /// Re-upload only the part of the painting that changed since last frame.
     fn upload_changes(&mut self) {
+        // Cropped (or a crop undone): what was in progress belonged to the old size.
+        if !self.texture.fits(&self.document) {
+            self.stroke_preview = None;
+            self.water_preview = None;
+            self.line_drag = None;
+            self.last_stroke_end = None;
+            self.select_drag = None;
+            self.view.fit = true;
+        }
         if let Some(region) = self.document.take_dirty()
             && !region.is_empty()
         {
@@ -707,6 +750,14 @@ impl OxideApp {
                 return;
             }
         }
+        // While cropping: ⌥⌘C again crops; undo/redo cancel it (the size may change).
+        if self.crop.is_some() {
+            match command {
+                Command::Crop => return self.apply_crop(),
+                Command::Undo | Command::Redo => self.cancel_crop(),
+                _ => {}
+            }
+        }
         let state_before = self.document.state_id();
         match command {
             Command::Record => self.toggle_recording(),
@@ -723,6 +774,7 @@ impl OxideApp {
                 self.save_iteration();
             }
             Command::ImportImage => self.import_image(),
+            Command::ImportLayers => self.import_layers(),
             Command::ImportScript => self.import_script(),
             Command::ImportBrushes => self.import_tips(ctx, false),
             Command::OpenReference => self.open_reference_image(),
@@ -745,6 +797,8 @@ impl OxideApp {
                 self.texture.set_greyscale(&self.document, on);
             }
             Command::Transform => self.start_transform(),
+            Command::Crop => self.start_crop(),
+            Command::CropToSelection => self.crop_to_selection(),
             Command::NewLayer => self.document.add_layer(),
             Command::DeleteLayer => {
                 if self.document.layers().len() > 1 {
@@ -798,8 +852,13 @@ impl OxideApp {
                 }
             }
             Command::GroupLayer => {
-                if self.document.group_active_layer().is_none() {
-                    self.info("This layer is already in a group.");
+                match self.document.group_active_layer() {
+                    // A new group's name is ready to type over in the Layers panel.
+                    Some(id) => {
+                        let name = self.document.group(id).map(|g| g.name.clone()).unwrap_or_default();
+                        self.renaming_group_row = Some((id, name, false));
+                    }
+                    None => self.info("This layer is already in a group."),
                 }
             }
             Command::Ungroup => {
@@ -866,7 +925,7 @@ impl OxideApp {
         let Some(menu) = &self.native_menu else { return false };
         let chosen = menu.chosen();
         // Ignore menu picks while a dialog is up (except Quit), like the in-window menus.
-        let dialog_open = self.pending.is_some() || self.new_artwork.open || self.select_canvas.open || self.export_dialog.open;
+        let dialog_open = self.modal_open();
         for command in chosen {
             if !dialog_open || command == Command::Quit {
                 self.run(command, ctx);
@@ -874,7 +933,7 @@ impl OxideApp {
         }
         // (Checked again: a command above may have opened a dialog.)
         let mut spec = self.menu_spec();
-        if self.pending.is_some() || self.new_artwork.open || self.select_canvas.open || self.export_dialog.open {
+        if self.modal_open() {
             menus::disable_all(&mut spec);
         }
         if let Some(menu) = &mut self.native_menu {
@@ -1138,13 +1197,17 @@ impl OxideApp {
                 }
             }
             ui.separator();
-            ui.label(format!(
-                "{} × {} px · {:.0}% · {}",
-                self.document.width(),
-                self.document.height(),
-                self.view.last_scale * 100.0,
-                self.document.layers()[self.document.active_index()].name,
+            let (w, h, dpi) = (self.document.width(), self.document.height(), self.document.dpi());
+            ui.label(format!("{w} × {h} px ·"));
+            let inches = |px: usize| px as f32 / dpi;
+            ui.label(format!("{dpi:.0} DPI ·")).on_hover_text(format!(
+                "Print size at {dpi:.0} DPI: {:.2} × {:.2} in ({:.1} × {:.1} cm)",
+                inches(w),
+                inches(h),
+                inches(w) * 2.54,
+                inches(h) * 2.54,
             ));
+            ui.label(format!("{:.0}% · {}", self.view.last_scale * 100.0, self.document.layers()[self.document.active_index()].name));
             let pen = self.pen.read();
             if pen.in_proximity {
                 ui.separator();
@@ -1195,7 +1258,7 @@ impl eframe::App for OxideApp {
         self.watch_theme_file(&ctx);
         self.bench_tick(&ctx);
         self.dry_over_time(&ctx);
-        if self.pending.is_none() && !self.new_artwork.open && !self.select_canvas.open && !self.export_dialog.open {
+        if !self.modal_open() {
             self.handle_shortcuts(&ctx);
         }
         // Files dropped on the window, or sent by Finder (double-click, Open With).
@@ -1240,10 +1303,12 @@ impl eframe::App for OxideApp {
 
         self.brush_creator_window(&ctx);
         self.new_group_dialog(&ctx);
+        self.color_group_dialog(&ctx);
         self.pen_settings_window(&ctx);
         self.settings_window(&ctx);
         self.mixing_palette_window(&ctx);
         self.transform_window(&ctx);
+        self.crop_window(&ctx);
         self.reference_window(&ctx);
         self.shortcuts_window(&ctx);
         self.help_window(&ctx);
@@ -1251,6 +1316,7 @@ impl eframe::App for OxideApp {
         // Drawn after New Artwork so it sits on top when opened from there.
         self.select_canvas_dialog(&ctx);
         self.export_dialog(&ctx);
+        self.import_layers_window(&ctx);
         self.pending_dialog(&ctx);
 
         // Slider drags (opacity, paper color) become one undo step: close the
@@ -1271,6 +1337,11 @@ impl eframe::App for OxideApp {
 }
 
 impl OxideApp {
+    /// Is a dialog up that blocks menus and shortcuts?
+    fn modal_open(&self) -> bool {
+        self.pending.is_some() || self.new_artwork.open || self.select_canvas.open || self.export_dialog.open || self.import_layers_dialog.is_open()
+    }
+
     /// Holding ⌥ over the canvas turns any tool (but Select) into the Picker until you let go.
     fn alt_pick(&mut self, ctx: &egui::Context) {
         let (alt, busy, hover) = ctx.input(|i| {
@@ -1283,7 +1354,12 @@ impl OxideApp {
         let over_canvas = hover.is_some_and(|p| self.last_workspace.contains(p));
         if alt && over_canvas && !ctx.egui_wants_keyboard_input() {
             // (Not the Select tool: there ⌥ subtracts from the selection.)
-            if !matches!(self.tool, Tool::Picker | Tool::Select) && self.stroke.is_none() && self.transform.is_none() && self.pick_return.is_none() {
+            if !matches!(self.tool, Tool::Picker | Tool::Select)
+                && self.stroke.is_none()
+                && self.transform.is_none()
+                && self.crop.is_none()
+                && self.pick_return.is_none()
+            {
                 self.pick_return = Some((self.tool, true));
                 self.tool = Tool::Picker;
             }

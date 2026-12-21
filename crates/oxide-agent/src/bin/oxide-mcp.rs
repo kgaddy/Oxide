@@ -124,7 +124,7 @@ impl OxideServer {
         run(&self.session, Command::SetBrush(Box::new(a)))
     }
 
-    #[tool(description = "Paint one stroke through the given points with the current tool, color, and brush. Points are [x, y] or [x, y, pressure].")]
+    #[tool(description = "Paint one stroke through the given points with the current tool, color, and brush. Points are [x, y], [x, y, pressure] or [x, y, pressure, twist] (twist: degrees the tip turns there, blended between points).")]
     async fn stroke(&self, Parameters(a): Parameters<StrokeArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::Stroke(a))
     }
@@ -160,6 +160,13 @@ impl OxideServer {
     )]
     async fn import_image(&self, Parameters(a): Parameters<ImportImageArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::ImportImage(a))
+    }
+
+    #[tool(
+        description = "Copy layers from another painting (.oxide) into this one, above the current layer, as one undo step: paint (wet and dry), thickness, masks, blend modes and groups come along. Pick them by indices or names; omit both for all. A painting of another size is centered (cropped if larger)."
+    )]
+    async fn import_layers(&self, Parameters(a): Parameters<ImportLayersArgs>) -> Result<CallToolResult, McpError> {
+        run(&self.session, Command::ImportLayers(a))
     }
 
     #[tool(description = "MultiColored brush: load 2–6 colors side by side across the brush (strokes start striped, then blend). Empty list = one color.")]
@@ -204,6 +211,13 @@ impl OxideServer {
     #[tool(description = "Selection actions: all, none, invert, feather (radius), fill (current color), clear (erase what's selected).")]
     async fn selection(&self, Parameters(a): Parameters<SelectionArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::Selection(a))
+    }
+
+    #[tool(
+        description = "Crop the whole painting to a box (x0, y0, x1, y1 in canvas pixels) or to the box around the selection (selection: true). Every layer keeps just that part and the canvas becomes that size. One undo step."
+    )]
+    async fn crop(&self, Parameters(a): Parameters<CropArgs>) -> Result<CallToolResult, McpError> {
+        run(&self.session, Command::Crop(a))
     }
 
     #[tool(description = "Put the current layer in a new layer group. Moving a layer (move_layer) against a group's edge moves it in or out of the group.")]
@@ -306,6 +320,20 @@ impl OxideServer {
     #[tool(description = "Read, replace, or append to the mixing palette's notes.")]
     async fn palette_notes(&self, Parameters(a): Parameters<PaletteNotesArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::PaletteNotes(a))
+    }
+
+    #[tool(
+        description = "List the palettes the user saved in Oxide: their saved mixing palettes (name and notes) and their color groups (named sets of hex colors from the Color panel)."
+    )]
+    async fn list_palettes(&self) -> Result<CallToolResult, McpError> {
+        run(&self.session, Command::ListPalettes(NoArgs {}))
+    }
+
+    #[tool(
+        description = "Load one of the user's saved mixing palettes (by name from list_palettes) as the current mixing palette; then snapshot target \"palette\" and palette_pick from it."
+    )]
+    async fn load_palette(&self, Parameters(a): Parameters<LoadPaletteArgs>) -> Result<CallToolResult, McpError> {
+        run(&self.session, Command::LoadPalette(a))
     }
 }
 

@@ -156,11 +156,15 @@ fn box_blur(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizont
     }
 }
 
+/// How selected a pixel must be to count as inside the outline. A selection
+/// with nothing this selected is dropped (see `Document::select`).
+pub const OUTLINE_LEVEL: f32 = 0.5;
+
 /// The selection's edge as line segments (canvas pixels), for drawing the
 /// outline: pixel borders between selected (≥ 0.5) and not. Straight runs
 /// are merged so big selections stay quick to draw.
 pub fn outline(data: &[f32], w: usize, h: usize) -> Vec<((f32, f32), (f32, f32))> {
-    let inside = |x: isize, y: isize| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && data[y as usize * w + x as usize] >= 0.5;
+    let inside = |x: isize, y: isize| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && data[y as usize * w + x as usize] >= OUTLINE_LEVEL;
     let mut segments = Vec::new();
     // Horizontal borders (between rows y-1 and y).
     for y in 0..=h as isize {

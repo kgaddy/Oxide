@@ -35,12 +35,16 @@ pub struct StrokePoint {
     pub tilt: Option<(f32, f32)>,
     /// Barrel rotation in degrees, if the pen reports it.
     pub rotation: Option<f32>,
+    /// Degrees added to the tip's angle here, whatever the rotation mode (0 =
+    /// none). Blended between points like pressure, so a scripted stroke can
+    /// twist a flat brush as it moves.
+    pub twist: f32,
 }
 
 impl StrokePoint {
     /// A mouse point: full pressure, no tilt or rotation.
     pub fn mouse(x: f32, y: f32) -> Self {
-        StrokePoint { x, y, pressure: 1.0, tilt: None, rotation: None }
+        StrokePoint { x, y, pressure: 1.0, tilt: None, rotation: None, twist: 0.0 }
     }
 
     /// The tip angle (degrees, before the brush's own angle) the pen asks for
@@ -131,6 +135,8 @@ struct PendingDab {
     pressure: f32,
     /// Tip angle from the pen (tilt/rotation modes), if any.
     pen_angle: Option<f32>,
+    /// Degrees added to the tip angle (`StrokePoint::twist`).
+    twist: f32,
     dir: (f32, f32),
     /// False for dabs placed before the brush moved (direction unknown).
     has_direction: bool,
@@ -197,7 +203,7 @@ impl Stroke {
             bristles: Vec::new(),
             travelled: 0.0,
         };
-        stroke.place(canvas, brush, x, y, point.pressure, point.pen_angle(brush.rotation));
+        stroke.place(canvas, brush, x, y, point.pressure, point.pen_angle(brush.rotation), point.twist);
         stroke
     }
 
@@ -211,6 +217,7 @@ impl Stroke {
     pub fn line_to_point(&mut self, canvas: &mut Canvas, brush: &Brush, point: StrokePoint) {
         let StrokePoint { x, y, .. } = point;
         let from_pressure = self.last_point.pressure;
+        let from_twist = self.last_point.twist;
         let pen_angle = point.pen_angle(brush.rotation);
         let (lx, ly) = self.last;
         let (dx, dy) = (x - lx, y - ly);
@@ -231,7 +238,8 @@ impl Stroke {
             self.turn_toward(brush, (ux, uy), (px, py), d - turned, self.travelled + d);
             turned = d;
             let pressure = from_pressure + (point.pressure - from_pressure) * t;
-            self.place_at(canvas, brush, px, py, pressure, pen_angle, self.travelled + d);
+            let twist = from_twist + (point.twist - from_twist) * t;
+            self.place_at(canvas, brush, px, py, pressure, pen_angle, twist, self.travelled + d);
             d += step;
         }
         self.turn_toward(brush, (ux, uy), (x, y), len - turned, self.travelled + len);
@@ -239,6 +247,11 @@ impl Stroke {
         self.travelled += len;
         self.last = (x, y);
         self.last_point = point;
+    }
+
+    /// Where the stroke has got to (canvas pixels): its last point.
+    pub fn end(&self) -> (f32, f32) {
+        self.last
     }
 
     /// Pen up: paint the held-back dabs, fading out as the brush lifts.
@@ -315,6 +328,7 @@ impl Stroke {
                 y: cy,
                 pressure: p.pressure,
                 pen_angle: p.pen_angle(brush.rotation),
+                twist: p.twist,
                 dir: ghost.dir,
                 has_direction: ghost.has_direction,
                 dist: end,
@@ -382,16 +396,18 @@ impl Stroke {
 
     /// Queue a dab; paint the oldest queued dabs once the queue is longer
     /// than the lift-off length.
-    fn place(&mut self, canvas: &mut Canvas, brush: &Brush, x: f32, y: f32, pressure: f32, pen_angle: Option<f32>) {
-        self.place_at(canvas, brush, x, y, pressure, pen_angle, self.travelled);
+    #[allow(clippy::too_many_arguments)]
+    fn place(&mut self, canvas: &mut Canvas, brush: &Brush, x: f32, y: f32, pressure: f32, pen_angle: Option<f32>, twist: f32) {
+        self.place_at(canvas, brush, x, y, pressure, pen_angle, twist, self.travelled);
     }
 
     /// [`Stroke::place`] for a dab `dist` pixels along the stroke.
     #[allow(clippy::too_many_arguments)]
-    fn place_at(&mut self, canvas: &mut Canvas, brush: &Brush, x: f32, y: f32, pressure: f32, pen_angle: Option<f32>, dist: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn place_at(&mut self, canvas: &mut Canvas, brush: &Brush, x: f32, y: f32, pressure: f32, pen_angle: Option<f32>, twist: f32, dist: f32) {
         let taper = brush.taper_at(dist, f32::INFINITY);
         let rough = brush.end_closeness(dist, f32::INFINITY, f32::INFINITY);
-        self.tail.push_back(PendingDab { x, y, pressure, pen_angle, dir: self.dir, has_direction: self.has_direction, dist, taper, rough });
+        self.tail.push_back(PendingDab { x, y, pressure, pen_angle, twist, dir: self.dir, has_direction: self.has_direction, dist, taper, rough });
         self.placed += 1;
         // (Wet paint: at least one dab waits, so a tap can be told apart from a stroke.)
         let keep = lift_off_dabs(brush).max(end_dabs(brush)).max(usize::from(self.wet.is_some()));
@@ -403,7 +419,7 @@ impl Stroke {
 
     /// Actually put paint down. `fade` is 1.0 normally, less while lifting off.
     fn paint(&mut self, canvas: &mut Canvas, brush: &Brush, dab: PendingDab, fade: f32) {
-        let PendingDab { x, y, pressure, pen_angle, dir, has_direction, taper, rough, .. } = dab;
+        let PendingDab { x, y, pressure, pen_angle, twist, dir, has_direction, taper, rough, .. } = dab;
         // The bristle streaks are laid out for the full-size brush.
         let pattern_radius = (brush.radius * brush.pressure_size(pressure)).max(0.5);
 
@@ -416,6 +432,7 @@ impl Stroke {
         } else if let Some(angle) = pen_angle {
             adjusted.angle = brush.angle + angle;
         }
+        adjusted.angle += twist;
         adjusted.radius = (brush.radius * brush.pressure_size(pressure) * taper).max(0.5);
         adjusted.opacity = brush.opacity * brush.pressure_opacity(pressure);
         // How solid the brush is set to paint, before pen pressure.
@@ -802,6 +819,63 @@ mod tests {
         let mut eraser = Stroke::begin(&mut canvas, &Brush { radius: 30.0, ..Brush::default() }, DabMode::Erase, 0.0, 20.0);
         eraser.line_to(&mut canvas, &Brush { radius: 30.0, ..Brush::default() }, 120.0, 20.0);
         assert!(canvas.relief()[20 * 120 + 60] < 0.05);
+    }
+
+    #[test]
+    fn plowing_thin_paint_over_and_over_doesnt_grow_bumps() {
+        // Nearly no impasto, scrubbed back and forth many times: the plow's
+        // push used to add 2.5 × the height under the brush along its edges
+        // each dab (more than it took from the middle), so even a trace of
+        // thickness grew up to the ceiling.
+        let max = |c: &Canvas| c.relief().iter().fold(0.0f32, |m, &h| m.max(h));
+        for bristles in [None, Some(crate::Bristles::default())] {
+            let mut canvas = Canvas::new(160, 160, Color::TRANSPARENT);
+            let thin = Brush {
+                radius: 10.0,
+                impasto: 0.0002,
+                loading: 0.8,
+                oiliness: 0.15,
+                wet_medium: true,
+                paint_mode: PaintMode::PaintMix,
+                bristles: bristles.clone(),
+                ..Brush::default()
+            };
+            for k in 0..60 {
+                let (s, c) = (k as f32 * 0.9).sin_cos();
+                let y = 50.0 + (k % 12) as f32 * 5.0;
+                line(&mut canvas, &thin, (80.0 - 50.0 * c, y - 20.0 * s), (80.0 + 50.0 * c, y + 20.0 * s));
+            }
+            let top = max(&canvas);
+            assert!(top < 0.05, "bristles {}: thin paint stays thin, max height {top}", bristles.is_some());
+        }
+    }
+
+    #[test]
+    fn scrubbing_thick_paint_keeps_its_texture_instead_of_a_flat_top() {
+        // Many loaded bristle strokes over one spot pump the paint up (the
+        // plow's push); a hard cap at the ceiling cut it off in a smooth,
+        // flat plateau.
+        let mut canvas = Canvas::new(200, 200, Color::TRANSPARENT);
+        let hairs = Brush {
+            radius: 16.0,
+            roundness: 0.6,
+            impasto: 1.0,
+            loading: 1.0,
+            wet_medium: true,
+            bristles: Some(crate::Bristles { count: 64, ..crate::Bristles::default() }),
+            ..Brush::default()
+        };
+        for k in 0..20 {
+            let (s, c) = (k as f32 * 0.7).sin_cos();
+            line(&mut canvas, &hairs, (100.0 - 40.0 * c, 100.0 - 40.0 * s), (100.0 + 40.0 * c, 100.0 + 40.0 * s));
+        }
+        let r = canvas.relief();
+        let spot = || (85..115).flat_map(|y| (85..115).map(move |x| y * 200 + x));
+        let near_top = spot().filter(|&i| r[i] >= crate::MAX_RELIEF - 0.05).count();
+        // (A hard cap left ~790 of the 900 px there; the soft ceiling ~160.)
+        assert!(near_top < 400, "the paint isn't cut off flat at the ceiling: {near_top} of 900 px at the top");
+        let slope = spot().map(|i| (r[i + 1] - r[i]).abs()).sum::<f32>() / 900.0;
+        assert!(slope > 0.04, "the surface still has bristle texture: {slope}");
     }
 
     fn line(canvas: &mut Canvas, brush: &Brush, from: (f32, f32), to: (f32, f32)) -> Stroke {
@@ -1206,7 +1280,7 @@ mod tests {
         let mut canvas = red_field();
         let brush =
             Brush { color: BLUE, radius: 6.0, oiliness: 0.6, wet_medium: true, paint_mode: mode, spacing: 0.05, mixing: Mixing::Rgb, ..Brush::default() };
-        let p = |x| StrokePoint { x, y: 20.0, pressure, tilt: None, rotation: None };
+        let p = |x| StrokePoint { x, y: 20.0, pressure, tilt: None, rotation: None, twist: 0.0 };
         let mut s = Stroke::begin_at(&mut canvas, &brush, DabMode::Paint, p(20.0), None);
         s.line_to_point(&mut canvas, &brush, p(80.0));
         s.finish(&mut canvas, &brush);
@@ -1282,7 +1356,7 @@ mod tests {
     fn light_pressure_makes_a_thinner_mark() {
         let brush = Brush { radius: 10.0, hardness: 1.0, spacing: 0.05, size_pressure: 1.0, ..Brush::default() };
         let mut c = Canvas::new(200, 40, Color::TRANSPARENT);
-        let p = |x, pressure| StrokePoint { x, y: 20.0, pressure, tilt: None, rotation: None };
+        let p = |x, pressure| StrokePoint { x, y: 20.0, pressure, tilt: None, rotation: None, twist: 0.0 };
         let mut stroke = Stroke::begin_at(&mut c, &brush, DabMode::Paint, p(10.0, 0.2), None);
         stroke.line_to_point(&mut c, &brush, p(100.0, 0.2));
         stroke.line_to_point(&mut c, &brush, p(190.0, 1.0));
@@ -1294,7 +1368,7 @@ mod tests {
 
     #[test]
     fn pen_tilt_turns_the_tip_and_rotation_falls_back_to_tilt() {
-        let tilted = StrokePoint { x: 0.0, y: 0.0, pressure: 1.0, tilt: Some((0.0, 0.5)), rotation: None };
+        let tilted = StrokePoint { x: 0.0, y: 0.0, pressure: 1.0, tilt: Some((0.0, 0.5)), rotation: None, twist: 0.0 };
         assert_eq!(tilted.pen_angle(Rotation::PenTilt), Some(90.0));
         assert_eq!(tilted.pen_angle(Rotation::PenRotation), Some(90.0), "no barrel rotation: use tilt");
         let twisted = StrokePoint { rotation: Some(30.0), ..tilted };

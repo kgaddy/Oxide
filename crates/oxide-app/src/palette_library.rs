@@ -3,7 +3,7 @@
 //! `~/Library/Application Support/Oxide/palettes/<name>.oxide`.
 
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
@@ -107,7 +107,7 @@ impl PaletteLibrary {
 
 /// Where saved palettes live (created if it doesn't exist yet).
 pub fn library_dir() -> Option<PathBuf> {
-    let dir = dirs::data_dir()?.join("Oxide").join("palettes");
+    let dir = oxide_commands::user_palettes::library_dir()?;
     fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
@@ -144,8 +144,7 @@ fn file_name_safe(name: &str) -> String {
 }
 
 fn load(path: &Path) -> Result<Document, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    Document::load(BufReader::new(file)).map_err(|e| e.to_string())
+    oxide_commands::user_palettes::load_palette_file(path)
 }
 
 fn write(path: &Path, palette: &Document) -> Result<(), String> {

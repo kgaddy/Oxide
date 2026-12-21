@@ -64,6 +64,7 @@ impl OxideApp {
             QuickItem::RgbSliders => self.rgb_sliders(ui),
             QuickItem::Pigments => self.pigment_swatches(ui),
             QuickItem::RecentColors => self.recent_swatches(ui),
+            QuickItem::ColorGroups => self.color_groups(ui),
             QuickItem::MultiColor => self.multicolor_controls(ui),
             QuickItem::MixingPalette => {
                 if ui.button("Mixing Palette").on_hover_text("Open or close the Mixing Palette (⇧⌘M)").clicked() {

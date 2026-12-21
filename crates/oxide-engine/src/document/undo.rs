@@ -89,7 +89,10 @@ impl Document {
                 Edit::AddLayer { index }
             }
             Edit::MoveLayer { from, to } => {
-                self.layers.swap(from, to);
+                // The layer now at `to` goes back to `from` (the layers in
+                // between shift back; for neighbors this is a swap).
+                let layer = self.layers.remove(to);
+                self.layers.insert(from, layer);
                 self.active = from;
                 Edit::MoveLayer { from: to, to: from }
             }
@@ -161,6 +164,20 @@ impl Document {
                 let current = self.layers[layer].flags();
                 self.layers[layer].set_flags(flags);
                 Edit::LayerFlags { layer, flags: current }
+            }
+            Edit::Resize { width, height, mut layers, selection } => {
+                for layer in &mut layers {
+                    // The paper may have changed since.
+                    layer.canvas.set_surface(self.surface.clone());
+                }
+                let edit = Edit::Resize {
+                    width: std::mem::replace(&mut self.width, width),
+                    height: std::mem::replace(&mut self.height, height),
+                    layers: std::mem::replace(&mut self.layers, layers),
+                    selection: std::mem::replace(&mut self.selection, selection),
+                };
+                self.after_resize();
+                edit
             }
             Edit::Batch { edits, label } => {
                 // Undo the parts in reverse order; the result redoes them in order.

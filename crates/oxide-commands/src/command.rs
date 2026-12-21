@@ -30,6 +30,7 @@ pub enum Command {
     Fill(FillArgs),
     LetDry(LetDryArgs),
     ImportImage(ImportImageArgs),
+    ImportLayers(ImportLayersArgs),
     ImportTip(PathArgs),
     AddLayer(AddLayerArgs),
     SelectLayer(LayerRefArgs),
@@ -50,6 +51,7 @@ pub enum Command {
     Ungroup(NoArgs),
     SetGroup(SetGroupArgs),
     TransformLayer(TransformLayerArgs),
+    Crop(CropArgs),
     Dry(DryArgs),
     Rewet(NoArgs),
     SetPaper(SetPaperArgs),
@@ -59,6 +61,8 @@ pub enum Command {
     PaletteAddSwatch(PaletteSwatchArgs),
     PalettePick(PointArgs),
     PaletteNotes(PaletteNotesArgs),
+    ListPalettes(NoArgs),
+    LoadPalette(LoadPaletteArgs),
 }
 
 /// No arguments.
@@ -244,7 +248,9 @@ pub struct SetBrushArgs {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct StrokeArgs {
-    /// Points along the stroke in canvas pixels: [x, y] or [x, y, pressure 0–1]. At least 1, at most 10000.
+    /// Points along the stroke in canvas pixels: [x, y], [x, y, pressure 0–1] or
+    /// [x, y, pressure, twist], where twist is degrees added to the tip's angle
+    /// there (blended between points), to turn a flat brush mid-stroke. At least 1, at most 10000.
     pub points: Vec<Vec<f32>>,
     /// Pressure for points that don't give one (default 1).
     pub pressure: Option<f32>,
@@ -349,6 +355,17 @@ pub struct ImportImageArgs {
     pub name: Option<String>,
 }
 
+/// Copy layers from another painting into this one, above the current layer.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ImportLayersArgs {
+    /// The other painting (.oxide or .reb).
+    pub path: String,
+    /// Its layers to take, by index (0 = bottom). Omit this and `names` for all of them.
+    pub indices: Option<Vec<usize>>,
+    /// Its layers to take, by name (case ignored).
+    pub names: Option<Vec<String>>,
+}
+
 /// Move, scale, rotate or flip the current layer's paint (around the center
 /// of its painted area). Omitted values = unchanged.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -369,6 +386,20 @@ pub struct TransformLayerArgs {
     pub rotation: Option<f32>,
     pub flip_horizontal: Option<bool>,
     pub flip_vertical: Option<bool>,
+}
+
+/// Crop the painting: every layer (and its mask) keeps just the box x0,y0–x1,y1
+/// (canvas pixels, clamped to the canvas); everything outside it is cut away
+/// and the canvas becomes that size. `selection: true` crops to the box around
+/// the selection instead. One undo step.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CropArgs {
+    /// Crop to the box around what's selected (the box values are ignored).
+    pub selection: Option<bool>,
+    pub x0: Option<f32>,
+    pub y0: Option<f32>,
+    pub x1: Option<f32>,
+    pub y1: Option<f32>,
 }
 
 /// Select a shape (canvas pixels). Painting, fill and clear then only work inside the selection.
@@ -518,6 +549,12 @@ pub struct PaletteNotesArgs {
     pub text: Option<String>,
     /// Add `text` as a new line instead of replacing the notes.
     pub append: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct LoadPaletteArgs {
+    /// A saved mixing palette's name from list_palettes (case doesn't matter).
+    pub name: String,
 }
 
 #[cfg(test)]

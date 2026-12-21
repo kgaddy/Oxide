@@ -57,8 +57,12 @@ impl Document {
     /// or is selected). The step keeps only the box where either selection
     /// has something, not two full-canvas copies.
     pub(super) fn replace_selection(&mut self, selection: Option<Vec<f32>>) -> Option<Edit> {
+        // A selection with nothing at least half selected is no selection: the
+        // outline is drawn at 50%, so such a selection would be invisible yet
+        // still keep every brush from painting (e.g. the faint ring a ⌥-subtract
+        // leaves along the subtracted shape's soft edge).
+        let selection = selection.filter(|s| s.iter().any(|&v| v >= selection::OUTLINE_LEVEL));
         let new_bounds = selection.as_deref().and_then(|s| transform::mask_bounds(s, self.width));
-        // An empty selection is no selection.
         let selection = selection.filter(|_| new_bounds.is_some()).map(Arc::new);
         let region = match (self.selection_bounds(), new_bounds) {
             (Some(a), Some(b)) => a.union(b),

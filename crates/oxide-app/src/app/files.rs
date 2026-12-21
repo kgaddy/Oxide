@@ -122,6 +122,8 @@ impl OxideApp {
             r.document_replaced(&self.document, path.as_deref());
         }
         self.stroke = None;
+        self.line_drag = None;
+        self.last_stroke_end = None;
         self.stroke_preview = None; // (it belonged to the old document)
         self.water_preview = None;
         self.saved_state = self.document.state_id();

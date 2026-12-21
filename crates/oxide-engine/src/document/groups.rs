@@ -77,6 +77,48 @@ impl Document {
         });
     }
 
+    /// The lowest and highest index of a group's layers (they sit together).
+    pub fn group_span(&self, id: u32) -> Option<(usize, usize)> {
+        let lo = self.layers.iter().position(|l| l.group == Some(id))?;
+        let hi = self.layers.iter().rposition(|l| l.group == Some(id))?;
+        Some((lo, hi))
+    }
+
+    /// Move a whole group so its layers go in at `slot` (an index counted
+    /// before they're taken out: 0 = the bottom, the number of layers = the
+    /// top), keeping their order, as one undo step: dragging a group's header
+    /// in the Layers panel. The caller picks a slot outside other groups.
+    /// The current layer moves with the group if it's in it.
+    pub fn move_group_to(&mut self, id: u32, slot: usize) -> bool {
+        let Some((lo, hi)) = self.group_span(id) else { return false };
+        let n = self.layers.len();
+        if slot > n || (lo..=hi + 1).contains(&slot) {
+            return false; // in place
+        }
+        let k = hi - lo + 1;
+        let active_offset = (lo..=hi).contains(&self.active).then(|| self.active - lo);
+        // One layer at a time (each an ordinary MoveLayer edit, so undo
+        // replays them backwards).
+        let moves: Vec<(usize, usize)> = if slot > hi { (0..k).map(|_| (lo, slot - 1)).collect() } else { (0..k).map(|j| (lo + j, slot + j)).collect() };
+        let mut edits = Vec::new();
+        for (from, to) in moves {
+            let layer = self.layers.remove(from);
+            self.layers.insert(to, layer);
+            edits.push(Edit::MoveLayer { from, to });
+        }
+        let new_lo = if slot > hi { slot - k } else { slot };
+        self.active = match active_offset {
+            Some(o) => new_lo + o,
+            // Another layer: it shifts by the group's size if the group passed it.
+            None if slot > hi && self.active > hi && self.active < slot => self.active - k,
+            None if slot < lo && self.active >= slot && self.active < lo => self.active + k,
+            None => self.active,
+        };
+        self.all_dirty = true;
+        self.record_batch(edits, "Move group");
+        true
+    }
+
     pub fn set_group_visible(&mut self, id: u32, visible: bool) {
         self.change_groups("Show/hide group", |doc| {
             if let Some(g) = doc.group_mut(id) {

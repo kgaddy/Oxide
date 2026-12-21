@@ -75,6 +75,41 @@ impl Document {
         }
     }
 
+    /// Move layer `from` to index `to` (its index after the move) and put
+    /// it in `group` (None = no group), as one undo step: dragging a layer
+    /// in the Layers panel. The caller keeps groups together (a layer only
+    /// lands inside or at the edge of the group it joins).
+    pub fn move_layer_to(&mut self, from: usize, to: usize, group: Option<u32>) -> bool {
+        let n = self.layers.len();
+        if from >= n || to >= n || group.is_some_and(|id| self.group(id).is_none()) {
+            return false;
+        }
+        if from == to && self.layers[from].group == group {
+            return false;
+        }
+        let mut edits = Vec::new();
+        if from != to {
+            let layer = self.layers.remove(from);
+            self.layers.insert(to, layer);
+            edits.push(Edit::MoveLayer { from, to });
+        }
+        if self.layers[to].group != group {
+            // (Recorded after the move, so it matches the new order.)
+            let before = self.group_state();
+            self.layers[to].group = group;
+            edits.push(Edit::Groups { other: before, label: "Move layer" });
+        }
+        self.active = to;
+        self.all_dirty = true;
+        let label = match group {
+            Some(_) if edits.len() == 1 && from == to => "Move layer into group",
+            None if edits.len() == 1 && from == to => "Move layer out of group",
+            _ => "Move layer",
+        };
+        self.record_batch(edits, label);
+        true
+    }
+
     pub fn toggle_visible(&mut self, index: usize) {
         self.layers[index].visible = !self.layers[index].visible;
         self.all_dirty = true;
