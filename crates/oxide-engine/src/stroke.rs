@@ -403,7 +403,6 @@ impl Stroke {
 
     /// [`Stroke::place`] for a dab `dist` pixels along the stroke.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn place_at(&mut self, canvas: &mut Canvas, brush: &Brush, x: f32, y: f32, pressure: f32, pen_angle: Option<f32>, twist: f32, dist: f32) {
         let taper = brush.taper_at(dist, f32::INFINITY);
         let rough = brush.end_closeness(dist, f32::INFINITY, f32::INFINITY);
