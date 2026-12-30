@@ -1,10 +1,12 @@
+<img width="1500" height="882" alt="Screenshot 2026-12-29 at 7 43 14 PM" src="https://github.com/user-attachments/assets/8311ff39-6712-4473-a078-b559c8800228" />
 # Oxide
 
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kevingaddy)
 
 A natural-media painting app written in Rust. It's developed on macOS and also builds for Windows and Linux. It focuses on **oils, acrylics and pen & ink**: paint that stays wet, smears and mixes like real pigment (blue + yellow = green), and builds up thick impasto that catches the light. AI agents such as Claude can paint in it too, through a built-in MCP server.
 
-<img width="1504" height="864" alt="Screenshot 2026-11-23 at 5 45 41 PM" src="https://github.com/user-attachments/assets/801f0b71-c594-4481-8421-58ee8adff3dc" />
+<img width="1500" height="882" alt="Screenshot 2026-12-29 at 7 43 14 PM" src="https://github.com/user-attachments/assets/a6f06f2a-6c94-47a5-b71c-5e7f823defeb" />
+
 
 
 > **Status:** early and in active development. The `.oxide` file format may still change. macOS is the main, tested platform; Windows and Linux compile but haven't been tried on real machines yet (see [Platform support](#platform-support)).
