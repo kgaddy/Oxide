@@ -121,6 +121,10 @@ pub struct Buffers {
 }
 
 impl Buffers {
+    /// Memory each pixel of a layer takes: dry and wet paint (4 floats each),
+    /// relief, wet relief and water (1 float each).
+    pub const BYTES_PER_PIXEL: usize = 2 * 16 + 3 * 4;
+
     /// Nothing painted, `n` pixels.
     pub fn empty(n: usize) -> Self {
         Buffers { dry: vec![[0.0; 4]; n], wet: vec![[0.0; 4]; n], relief: vec![0.0; n], wet_relief: vec![0.0; n], water: vec![0.0; n] }
@@ -1106,6 +1110,11 @@ pub(crate) fn unpremultiply(p: [f32; 4]) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_per_pixel_matches_the_buffers() {
+        assert_eq!(Buffers::empty(10).bytes(), 10 * Buffers::BYTES_PER_PIXEL);
+    }
 
     fn close(a: Color, b: Color) -> bool {
         (a.r - b.r).abs() < 1e-4 && (a.g - b.g).abs() < 1e-4 && (a.b - b.b).abs() < 1e-4 && (a.a - b.a).abs() < 1e-4

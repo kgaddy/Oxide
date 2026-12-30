@@ -5,6 +5,7 @@ mod canvas_view;
 mod color_groups;
 pub use canvas_view::ViewXform;
 mod bench;
+mod big_canvas;
 mod canvas_size;
 mod crop;
 mod drying;
@@ -244,6 +245,8 @@ pub struct OxideApp {
     crop: Option<crop::CropTool>,
     /// Image → Canvas Size…, while its dialog is open.
     canvas_size_dialog: Option<canvas_size::CanvasSizeDialog>,
+    /// A very large canvas waiting for "are you sure?".
+    big_canvas: Option<big_canvas::BigCanvas>,
     /// How long our code took to build the last frames (ms, smoothed), shown
     /// in the status bar so slowdowns are easy to spot.
     frame_ms: f32,
@@ -458,7 +461,7 @@ impl OxideApp {
         let starts = Tool::ALL.map(|tool| app_settings.tool_start(tool));
         // Behind the New Artwork dialog: the last-used (or default) canvas,
         // so there's something to paint on if you cancel or turn the dialog off.
-        let mut document = new_artwork.spec().create();
+        let mut document = new_artwork.startup_spec().create();
         document.take_dirty();
         let texture = TiledTexture::new(ctx, &document);
         let c = Color::BLACK;
@@ -524,6 +527,7 @@ impl OxideApp {
             transform: None,
             crop: None,
             canvas_size_dialog: None,
+            big_canvas: None,
             stabilizer: Default::default(),
             show_shortcuts: false,
             help: Default::default(),
@@ -1320,6 +1324,7 @@ impl eframe::App for OxideApp {
         self.new_artwork_dialog(&ctx);
         // Drawn after New Artwork so it sits on top when opened from there.
         self.select_canvas_dialog(&ctx);
+        self.big_canvas_dialog(&ctx);
         self.export_dialog(&ctx);
         self.import_layers_window(&ctx);
         self.pending_dialog(&ctx);

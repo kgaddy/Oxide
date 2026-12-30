@@ -5,6 +5,7 @@
 use eframe::egui::{self, Vec2};
 use oxide_engine::{Color, Paper, PaperSettings};
 
+use super::big_canvas::{BigCanvas, canvas_bytes, is_big, size_text};
 use super::files::{NewSpec, PendingAction};
 use super::select_canvas::CanvasTarget;
 use super::{OxideApp, PAPER, default_surface, to_color32};
@@ -16,8 +17,6 @@ const PREVIEW: [usize; 2] = [110, 150];
 const DIALOG_SIZE: [f32; 2] = [980.0, 560.0];
 /// Canvases bigger than this (in pixels per side) aren't allowed.
 pub(super) const MAX_SIDE: f64 = oxide_commands::session::MAX_SIDE as f64;
-/// Each layer stores dry + wet paint as 4 floats each: 32 bytes per pixel.
-pub(super) const BYTES_PER_PIXEL_PER_LAYER: f64 = 32.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum SizeTab {
@@ -83,6 +82,18 @@ impl NewArtwork {
         }
     }
 
+    /// The painting to start the app with: the last choices, but never a very
+    /// large canvas. If one used up the memory, Oxide would crash at every start.
+    pub fn startup_spec(&self) -> NewSpec {
+        let mut spec = self.spec();
+        if is_big(spec.width, spec.height, 1) {
+            let a4 = &print_presets()[0];
+            let (w, h) = a4.pixels();
+            (spec.width, spec.height, spec.dpi) = (w.round() as usize, h.round() as usize, a4.dpi as f32);
+        }
+        spec
+    }
+
     fn choice(&self) -> NewArtworkChoice {
         let c = self.paper_color;
         NewArtworkChoice {
@@ -121,7 +132,7 @@ pub fn paper_name(surface: PaperSettings) -> String {
 
 impl OxideApp {
     pub(super) fn new_artwork_dialog(&mut self, ctx: &egui::Context) {
-        if !self.new_artwork.open || self.pending.is_some() {
+        if !self.new_artwork.open || self.pending.is_some() || self.big_canvas.is_some() {
             return;
         }
         let mut action = None;
@@ -162,16 +173,22 @@ impl OxideApp {
         if modal.should_close() {
             close = true;
         }
-        if let Some(action) = action {
-            if matches!(action, PendingAction::New(_)) {
-                self.app_settings.last_new_artwork = Some(self.new_artwork.choice());
-                self.save_app_settings();
-            }
-            self.new_artwork.open = false;
-            self.request(action, ctx);
-        } else if close {
-            self.new_artwork.open = false;
+        match action {
+            Some(PendingAction::New(spec)) if is_big(spec.width, spec.height, 1) => self.big_canvas = Some(BigCanvas::New(spec)),
+            Some(action) => self.start_new_artwork(action, ctx),
+            None if close => self.new_artwork.open = false,
+            None => {}
         }
+    }
+
+    /// Close the dialog and do what was chosen in it.
+    pub(super) fn start_new_artwork(&mut self, action: PendingAction, ctx: &egui::Context) {
+        if matches!(action, PendingAction::New(_)) {
+            self.app_settings.last_new_artwork = Some(self.new_artwork.choice());
+            self.save_app_settings();
+        }
+        self.new_artwork.open = false;
+        self.request(action, ctx);
     }
 
     fn recent_column(&mut self, ui: &mut egui::Ui, action: &mut Option<PendingAction>) {
@@ -281,9 +298,9 @@ impl OxideApp {
                 ui.label(format!("{w} x {h} pixels"));
                 ui.label(format!("{:.2} x {:.2} cm", Unit::Cm.px_to(w, dpi), Unit::Cm.px_to(h, dpi)));
                 ui.label(format!("{:.2} x {:.2} inches", Unit::Inch.px_to(w, dpi), Unit::Inch.px_to(h, dpi)));
-                let mb = w * h * BYTES_PER_PIXEL_PER_LAYER / (1024.0 * 1024.0);
-                let text = format!("≈ {mb:.0} MB per layer");
-                if mb > 1024.0 {
+                let (w, h) = (w as usize, h as usize);
+                let text = format!("≈ {} per layer", size_text(canvas_bytes(w, h, 1)));
+                if is_big(w, h, 1) {
                     ui.colored_label(ui.visuals().warn_fg_color, text)
                         .on_hover_text("Very large: each layer (plus undo) needs this much memory. Painting may be slow.");
                 } else {
@@ -471,4 +488,20 @@ fn paper_preview(settings: PaperSettings, color: Color, [w, h]: [usize; 2]) -> e
         }
     }
     egui::ColorImage::from_rgba_unmultiplied([w, h], &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_starts_with_a_very_large_canvas() {
+        let mut na = NewArtwork::from_settings(&AppSettings::default());
+        (na.width_px, na.height_px) = (3000.0, 2000.0);
+        assert_eq!(na.startup_spec(), na.spec());
+        (na.width_px, na.height_px) = (MAX_SIDE, MAX_SIDE);
+        let start = na.startup_spec();
+        assert_eq!((start.width, start.height), (1654, 2339));
+        assert_eq!(na.spec().width, 16_384, "the dialog still remembers the size");
+    }
 }

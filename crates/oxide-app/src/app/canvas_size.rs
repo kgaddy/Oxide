@@ -5,7 +5,8 @@
 use eframe::egui::{self, Color32, Key, Sense, Stroke as LineStroke, Vec2};
 use oxide_commands::command::{CanvasSizeArgs, anchor_name};
 
-use super::new_artwork::{BYTES_PER_PIXEL_PER_LAYER, MAX_SIDE};
+use super::big_canvas::{BigCanvas, canvas_bytes, is_big, size_text};
+use super::new_artwork::MAX_SIDE;
 use super::{OxideApp, to_color32};
 use crate::settings::Unit;
 
@@ -63,6 +64,9 @@ impl OxideApp {
         let dpi = f64::from(self.document.dpi());
         let layers = self.document.layers().len();
         let paper = to_color32(self.document.paper());
+        if self.big_canvas.is_some() {
+            return; // (asking about the size typed here)
+        }
         let Some(d) = &mut self.canvas_size_dialog else { return };
         let mut apply = false;
         let mut cancel = false;
@@ -153,9 +157,10 @@ impl OxideApp {
             if w < old_w || h < old_h {
                 ui.colored_label(ui.visuals().warn_fg_color, "Smaller than the painting: paint past the new edge is cut away.");
             }
-            let mb = (w * h * layers) as f64 * BYTES_PER_PIXEL_PER_LAYER / (1024.0 * 1024.0);
-            if mb > 2048.0 {
-                ui.colored_label(ui.visuals().warn_fg_color, format!("Very large: about {:.1} GB for {layers} layers, plus undo.", mb / 1024.0));
+            if is_big(w, h, layers) {
+                let total = size_text(canvas_bytes(w, h, layers));
+                let plural = if layers == 1 { "" } else { "s" };
+                ui.colored_label(ui.visuals().warn_fg_color, format!("Very large: about {total} for {layers} layer{plural}, plus undo."));
             }
 
             ui.add_space(8.0);
@@ -171,14 +176,17 @@ impl OxideApp {
         // Enter (not while typing a number).
         apply |= !typing && ctx.input(|i| i.key_pressed(Key::Enter));
 
-        if apply {
+        let (width, height) = d.size();
+        if apply && width * height > old_w * old_h && is_big(width, height, layers) {
+            self.big_canvas = Some(BigCanvas::Resize { width, height });
+        } else if apply {
             self.apply_canvas_size();
         } else if cancel || modal.should_close() {
             self.canvas_size_dialog = None;
         }
     }
 
-    fn apply_canvas_size(&mut self) {
+    pub(super) fn apply_canvas_size(&mut self) {
         let Some(d) = self.canvas_size_dialog.take() else { return };
         let (w, h) = d.size();
         let old = (self.document.width(), self.document.height());
