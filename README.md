@@ -1,4 +1,4 @@
-<img width="1500" height="882" alt="Screenshot 2026-12-29 at 7 43 14 PM" src="https://github.com/user-attachments/assets/8311ff39-6712-4473-a078-b559c8800228" />
+
 # Oxide
 
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kevingaddy)
