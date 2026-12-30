@@ -165,7 +165,7 @@ impl Document {
                 self.layers[layer].set_flags(flags);
                 Edit::LayerFlags { layer, flags: current }
             }
-            Edit::Resize { width, height, mut layers, selection } => {
+            Edit::Resize { width, height, mut layers, selection, label } => {
                 for layer in &mut layers {
                     // The paper may have changed since.
                     layer.canvas.set_surface(self.surface.clone());
@@ -175,6 +175,7 @@ impl Document {
                     height: std::mem::replace(&mut self.height, height),
                     layers: std::mem::replace(&mut self.layers, layers),
                     selection: std::mem::replace(&mut self.selection, selection),
+                    label,
                 };
                 self.after_resize();
                 edit

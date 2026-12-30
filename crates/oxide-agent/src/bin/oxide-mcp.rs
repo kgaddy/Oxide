@@ -24,6 +24,23 @@ struct OxideServer {
     tool_router: ToolRouter<Self>,
 }
 
+/// Agents get smaller canvases than the app and scripts, so a runaway one
+/// can't use up the machine's memory.
+const AGENT_MAX_SIDE: u32 = 8192;
+
+/// Refuse a canvas bigger than agents may make.
+fn check_size(command: &Command) -> Result<(), String> {
+    let sides = match command {
+        Command::NewPainting(a) => [Some(a.width), Some(a.height)],
+        Command::CanvasSize(a) => [a.width, a.height],
+        _ => return Ok(()),
+    };
+    if sides.into_iter().flatten().any(|v| v > AGENT_MAX_SIDE) {
+        return Err(format!("Width and height must be 16–{AGENT_MAX_SIDE} pixels."));
+    }
+    Ok(())
+}
+
 /// Run a command and turn its output (or error) into an MCP tool result.
 /// Errors are returned as tool errors with a readable message, so the agent
 /// can correct itself instead of failing.
@@ -33,6 +50,9 @@ struct OxideServer {
 /// runtime (see `main`). If a command panics, the agent gets an error and
 /// the server keeps going: the lock is recovered instead of staying poisoned.
 fn run(session: &Mutex<Session>, command: Command) -> Result<CallToolResult, McpError> {
+    if let Err(message) = check_size(&command) {
+        return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute(command)))
         .unwrap_or_else(|_| {
             Err("Oxide hit an internal error running that command (a bug; details on stderr). The painting is still open; check it with info or snapshot."
@@ -158,7 +178,7 @@ impl OxideServer {
     }
 
     #[tool(
-        description = "Load an image as a layer. With reference: true it becomes the locked tracing layer (scaled to fit) and strokes take their color from it."
+        description = "Load an image as a layer, centered at its own size (place: {fit: \"fit\"} shrinks or grows it to show all of it). With reference: true it becomes the locked tracing layer (scaled to fit) and strokes take their color from it."
     )]
     async fn import_image(&self, Parameters(a): Parameters<ImportImageArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::ImportImage(a))
@@ -198,9 +218,11 @@ impl OxideServer {
         run(&self.session, Command::Cut(NoArgs {}))
     }
 
-    #[tool(description = "Paste the last copy on a new layer, at the same place.")]
-    async fn paste(&self) -> Result<CallToolResult, McpError> {
-        run(&self.session, Command::Paste(NoArgs {}))
+    #[tool(
+        description = "Paste the last copy at the same place: on a new layer, or onto the current layer (current_layer: true), where `place` can move, scale, rotate or flip it."
+    )]
+    async fn paste(&self, Parameters(a): Parameters<PasteArgs>) -> Result<CallToolResult, McpError> {
+        run(&self.session, Command::Paste(a))
     }
 
     #[tool(
@@ -220,6 +242,13 @@ impl OxideServer {
     )]
     async fn crop(&self, Parameters(a): Parameters<CropArgs>) -> Result<CallToolResult, McpError> {
         run(&self.session, Command::Crop(a))
+    }
+
+    #[tool(
+        description = "Make the canvas bigger (or smaller) without scaling the paint: width and/or height in pixels, anchor = where the painting sits on the new canvas (center by default; e.g. top adds the new height below it). New room is empty on every layer; a side that gets smaller is cut. One undo step."
+    )]
+    async fn canvas_size(&self, Parameters(a): Parameters<CanvasSizeArgs>) -> Result<CallToolResult, McpError> {
+        run(&self.session, Command::CanvasSize(a))
     }
 
     #[tool(description = "Put the current layer in a new layer group. Moving a layer (move_layer) against a group's edge moves it in or out of the group.")]
@@ -361,4 +390,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = OxideServer::new().serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agents_get_smaller_canvases() {
+        let ok = |json: &str| check_size(&serde_json::from_str(json).unwrap()).is_ok();
+        assert!(ok(r#"{"command": "new_painting", "width": 8192, "height": 100}"#));
+        assert!(!ok(r#"{"command": "new_painting", "width": 100, "height": 8193}"#));
+        assert!(ok(r#"{"command": "canvas_size", "width": 8192}"#));
+        assert!(!ok(r#"{"command": "canvas_size", "height": 9000}"#));
+    }
 }

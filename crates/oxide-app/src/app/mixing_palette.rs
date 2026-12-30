@@ -6,6 +6,7 @@
 use eframe::egui::{self, Color32, Sense, Stroke as LineStroke, Vec2};
 use oxide_engine::{Brush, Color, DabMode, Document, Stroke, StrokePoint};
 
+use super::file_dialogs::{Ask, FileJob};
 use super::{OxideApp, to_color32};
 use crate::palette_library::{self, PaletteLibrary, THUMB};
 use crate::tiles::TiledTexture;
@@ -103,6 +104,12 @@ impl MixingPalette {
 }
 
 impl OxideApp {
+    /// Add a palette file to the library.
+    pub(super) fn import_palette_file(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        let result = self.mixing_palette.library.import(ctx, path);
+        self.mixing_palette.message = Some(result.map(|()| "Imported into the library".to_string()));
+    }
+
     pub(super) fn mixing_palette_window(&mut self, ctx: &egui::Context) {
         if !self.mixing_palette.open {
             return;
@@ -194,14 +201,13 @@ impl OxideApp {
             }
             self.mixing_palette.save_name = None;
         }
-        let mut import_dialog = rfd::FileDialog::new().add_filter("Oxide palette", &["oxide"]);
-        if let Some(dir) = palette_library::library_dir() {
-            // Start where palettes are saved, not on the Desktop.
-            import_dialog = import_dialog.set_directory(dir);
-        }
-        if import && let Some(path) = import_dialog.pick_file() {
-            let result = self.mixing_palette.library.import(ui.ctx(), &path);
-            self.mixing_palette.message = Some(result.map(|()| "Imported into the library".to_string()));
+        if import {
+            let mut dialog = rfd::AsyncFileDialog::new().add_filter("Oxide palette", &["oxide"]);
+            if let Some(dir) = palette_library::library_dir() {
+                // Start where palettes are saved, not on the Desktop.
+                dialog = dialog.set_directory(dir);
+            }
+            self.ask_file(dialog, Ask::OpenFile, FileJob::ImportPalette);
         }
 
         let palette = self.document.palette.as_mut().expect("made above");

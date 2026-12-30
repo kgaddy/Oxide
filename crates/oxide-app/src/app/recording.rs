@@ -2,11 +2,14 @@
 //! oxide-run script (.jsonl). Stop asks where to save it. The recorder
 //! itself (what gets written) is `oxide_commands::recorder`.
 
+use std::path::Path;
+
 use oxide_commands::Command as Script;
 use oxide_commands::command::*;
 use oxide_commands::recorder::{Hand, Recorder};
 use oxide_engine::Document;
 
+use super::file_dialogs::{Ask, FileJob};
 use super::{Command, OxideApp};
 use crate::settings::DialogFolder;
 
@@ -43,15 +46,15 @@ impl OxideApp {
             self.recorder = Some(Recorder::start(&self.document, unchanged));
             return self.info("Recording: strokes and actions are written down. Press Stop to save them as a script.");
         }
-        let strokes = self.recorder.as_ref().map_or(0, Recorder::strokes);
-        let Some(path) =
-            self.dialog(DialogFolder::Recordings).add_filter("oxide-run script", &["jsonl"]).set_file_name(format!("{}.jsonl", self.file_stem())).save_file()
-        else {
-            return self.info("Still recording (not saved). Press Stop again to save.");
-        };
-        self.remember_folder(DialogFolder::Recordings, &path);
+        let dialog = self.dialog(DialogFolder::Recordings).add_filter("oxide-run script", &["jsonl"]).set_file_name(format!("{}.jsonl", self.file_stem()));
+        self.ask_file(dialog, Ask::SaveFile, FileJob::SaveRecording);
+    }
+
+    /// Stop recording and write the script.
+    pub(super) fn save_recording(&mut self, path: &Path) {
         let path = path.with_extension("jsonl");
         let Some(recorder) = self.recorder.take() else { return };
+        let strokes = recorder.strokes();
         match recorder.save(&path) {
             Ok(()) => self.info(format!("Saved the recording ({strokes} strokes) to {}", path.display())),
             Err(e) => {
@@ -65,7 +68,9 @@ impl OxideApp {
     /// in the panels (so they're written before the next action).
     pub(super) fn recording_frame(&mut self, pointer_down: bool) {
         if !pointer_down && self.stroke.is_none() {
-            self.with_recorder(|r, _, doc| r.sync(doc));
+            // (An image being placed is on a layer that's written once it's applied.)
+            let importing = self.importing_image();
+            self.with_recorder(|r, _, doc| if importing { r.sync_paper(doc) } else { r.sync(doc) });
         }
     }
 

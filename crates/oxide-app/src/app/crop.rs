@@ -139,10 +139,8 @@ impl CropTool {
 
     /// What dragging from this screen position would do.
     fn grip_at(&self, screen: Pos2, xf: &ViewXform) -> Grip {
-        for ((hx, hy), c) in self.handles() {
-            if xf.to_screen(c).distance(screen) <= GRAB {
-                return Grip::Resize { hx, hy };
-            }
+        if let Some((hx, hy)) = super::canvas_view::nearest_handle(self.handles(), screen, xf, GRAB) {
+            return Grip::Resize { hx, hy };
         }
         // Close to an edge (handles can be small on a small box).
         let p = xf.to_canvas(screen);
@@ -169,7 +167,13 @@ impl CropTool {
     fn dragged(&mut self, p: Vec2, keep_shape: bool, w: f32, h: f32) {
         let Some(drag) = &self.drag else { return };
         let s = drag.start;
-        let p = Vec2::new(p.x.clamp(0.0, w), p.y.clamp(0.0, h));
+        let inside = |p: Vec2| Vec2::new(p.x.clamp(0.0, w), p.y.clamp(0.0, h));
+        // A handle keeps its distance to the pointer (no jump at the start).
+        let off = match drag.grip {
+            Grip::Resize { hx, hy } => Vec2::new(if hx < 0 { s[0] } else { s[2] }, if hy < 0 { s[1] } else { s[3] }) - drag.from,
+            Grip::Move | Grip::New => Vec2::ZERO,
+        };
+        let p = inside(p + off);
         // A fixed ratio, or Shift: the box's current proportions.
         let ratio = self.ratio.or(keep_shape.then(|| (s[2] - s[0]).max(1.0) / (s[3] - s[1]).max(1.0)));
         self.rect = match drag.grip {
@@ -180,7 +184,7 @@ impl CropTool {
                 let y0 = (s[1] + d.y).clamp(0.0, h - bh);
                 [x0, y0, x0 + bw, y0 + bh]
             }
-            Grip::New => corner_drag(drag.from, p, ratio, w, h),
+            Grip::New => corner_drag(inside(drag.from), p, ratio, w, h),
             Grip::Resize { hx, hy } if hx != 0 && hy != 0 => {
                 // The opposite corner stays put.
                 let anchor = Vec2::new(if hx < 0 { s[2] } else { s[0] }, if hy < 0 { s[3] } else { s[1] });
@@ -305,12 +309,8 @@ impl OxideApp {
     pub(super) fn crop_canvas_input(&mut self, ui: &egui::Ui, response: &egui::Response, xf: &ViewXform, navigating: bool) {
         let (w, h) = (self.document.width() as f32, self.document.height() as f32);
         let Some(tool) = &mut self.crop else { return };
-        if !navigating
-            && response.drag_started_by(PointerButton::Primary)
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            let from = xf.to_canvas(pos);
-            tool.drag = Some(Drag { grip: tool.grip_at(pos, xf), start: tool.rect, from: Vec2::new(from.x.clamp(0.0, w), from.y.clamp(0.0, h)) });
+        if !navigating && let Some(pos) = super::canvas_view::drag_started_at(ui, response) {
+            tool.drag = Some(Drag { grip: tool.grip_at(pos, xf), start: tool.rect, from: xf.to_canvas(pos) });
         }
         if tool.drag.is_some() {
             if response.dragged_by(PointerButton::Primary)
@@ -403,6 +403,8 @@ impl OxideApp {
         let mut apply = false;
         let mut cancel = false;
 
+        // (Before the fields run: Enter ends typing in that same frame.)
+        let typing = ctx.egui_wants_keyboard_input();
         egui::Window::new("Crop").order(egui::Order::Foreground).default_pos(start).movable(true).collapsible(false).resizable(false).show(ctx, |ui| {
             let [x0, y0, x1, y1] = tool.rect.map(f32::round);
             let (mut x, mut y, mut w, mut h) = (x0, y0, x1 - x0, y1 - y0);
@@ -498,7 +500,7 @@ impl OxideApp {
         });
 
         // Keys (not while typing a number in the panel): Enter, Esc, arrows nudge the box.
-        if !ctx.egui_wants_keyboard_input() {
+        if !typing {
             ctx.input(|i| {
                 apply |= i.key_pressed(Key::Enter);
                 cancel |= i.key_pressed(Key::Escape);
@@ -547,6 +549,57 @@ mod tests {
         assert_eq!(r, [150.0, 10.0, 200.0, 35.0], "stops at the canvas edge, still 2 : 1");
         let r = corner_drag(Vec2::new(50.0, 50.0), Vec2::new(20.0, 80.0), None, 200.0, 200.0);
         assert_eq!(r, [20.0, 50.0, 50.0, 80.0], "dragging left works");
+    }
+
+    fn xform() -> ViewXform {
+        ViewXform { center: Pos2::new(200.0, 200.0), scale: 1.0, angle: 0.0, flip: false, size: Vec2::splat(300.0) }
+    }
+
+    /// Press each handle a little off its middle and drag fast: the first
+    /// move already leaves the handle, which used to start a new box.
+    #[test]
+    fn every_handle_resizes_even_when_dragged_fast() {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.0));
+        for i in 0..8 {
+            let xf = xform();
+            let mut tool = CropTool::new(300, 300);
+            tool.rect = [50.0, 60.0, 250.0, 260.0];
+            let ((hx, hy), c) = tool.handles()[i];
+            let press = xf.to_screen(c) + Vec2::new(4.0, 3.0);
+            let ctx = egui::Context::default();
+            let button = |pressed| egui::Event::PointerButton { pos: press, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            let by = Vec2::new(-30.0, -25.0);
+            let frames = [vec![], vec![egui::Event::PointerMoved(press)], vec![button(true)], vec![egui::Event::PointerMoved(press + by)]];
+            let mut started = None;
+            for events in frames {
+                let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let response = ui.interact(screen, egui::Id::new("canvas"), egui::Sense::click_and_drag());
+                    started = started.or(super::super::canvas_view::drag_started_at(ui, &response));
+                });
+                // (Nothing is drawn here; egui wants that said.)
+                output.textures_delta.clear();
+            }
+            assert_eq!(started, Some(press), "handle {hx}, {hy}: where it was pressed");
+            let grip = tool.grip_at(press, &xf);
+            assert!(grip == Grip::Resize { hx, hy }, "handle {hx}, {hy}");
+            tool.drag = Some(Drag { grip, start: tool.rect, from: xf.to_canvas(press) });
+            tool.dragged(xf.to_canvas(press + by), false, 300.0, 300.0);
+            // Only the grabbed sides move, by exactly what the pointer moved.
+            let side = |on: bool, v: f32, d: f32| if on { v + d } else { v };
+            let want = [side(hx < 0, 50.0, by.x), side(hy < 0, 60.0, by.y), side(hx > 0, 250.0, by.x), side(hy > 0, 260.0, by.y)];
+            assert!(tool.rect.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "handle {hx}, {hy}: {:?}, not {want:?}", tool.rect);
+        }
+    }
+
+    #[test]
+    fn a_small_box_grabs_the_nearest_handle() {
+        let xf = xform();
+        let mut tool = CropTool::new(300, 300);
+        tool.rect = [100.0, 100.0, 108.0, 108.0];
+        for ((hx, hy), c) in tool.handles() {
+            assert!(tool.grip_at(xf.to_screen(c), &xf) == Grip::Resize { hx, hy }, "handle {hx}, {hy}");
+        }
     }
 
     #[test]

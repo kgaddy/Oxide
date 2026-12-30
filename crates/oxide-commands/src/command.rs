@@ -43,7 +43,7 @@ pub enum Command {
     ClearLayer(LayerRefArgs),
     Copy(NoArgs),
     Cut(NoArgs),
-    Paste(NoArgs),
+    Paste(PasteArgs),
     Select(SelectArgs),
     Selection(SelectionArgs),
     Mask(MaskArgs),
@@ -52,6 +52,7 @@ pub enum Command {
     SetGroup(SetGroupArgs),
     TransformLayer(TransformLayerArgs),
     Crop(CropArgs),
+    CanvasSize(CanvasSizeArgs),
     Dry(DryArgs),
     Rewet(NoArgs),
     SetPaper(SetPaperArgs),
@@ -71,9 +72,9 @@ pub struct NoArgs {}
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct NewPaintingArgs {
-    /// Width in pixels (16–8192).
+    /// Width in pixels (16–16384; over MCP at most 8192).
     pub width: u32,
-    /// Height in pixels (16–8192).
+    /// Height in pixels (16–16384; over MCP at most 8192).
     pub height: u32,
     /// Print resolution (dots per inch). Default 200.
     pub dpi: Option<f32>,
@@ -353,6 +354,11 @@ pub struct ImportImageArgs {
     pub reference: Option<bool>,
     /// Layer name (default: the file name).
     pub name: Option<String>,
+    /// Scale, move, rotate or flip the whole image as it lands, e.g.
+    /// {"fit": "fit"} to see all of an image bigger than the canvas. (Without
+    /// it, whatever is outside the canvas is cut off, and transform_layer
+    /// can't bring it back.) Not for reference photos.
+    pub place: Option<TransformLayerArgs>,
 }
 
 /// Copy layers from another painting into this one, above the current layer.
@@ -364,6 +370,16 @@ pub struct ImportLayersArgs {
     pub indices: Option<Vec<usize>>,
     /// Its layers to take, by name (case ignored).
     pub names: Option<Vec<String>>,
+}
+
+/// Paste the last copy, at the place it was copied from.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PasteArgs {
+    /// true = onto the current layer, on top of its paint (this drops the
+    /// selection). Default false = on a new layer above it.
+    pub current_layer: Option<bool>,
+    /// With `current_layer`: move, scale, rotate or flip just the pasted paint as it lands.
+    pub place: Option<TransformLayerArgs>,
 }
 
 /// Move, scale, rotate or flip the current layer's paint (around the center
@@ -400,6 +416,33 @@ pub struct CropArgs {
     pub y0: Option<f32>,
     pub x1: Option<f32>,
     pub y1: Option<f32>,
+}
+
+/// Make the canvas bigger (or smaller) without scaling the paint: new room is
+/// empty on every layer, a side that gets smaller is cut. One undo step.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CanvasSizeArgs {
+    /// New width in pixels (16–16384; over MCP at most 8192). Default: unchanged.
+    pub width: Option<u32>,
+    /// New height in pixels (16–16384; over MCP at most 8192). Default: unchanged.
+    pub height: Option<u32>,
+    /// Where the painting sits on the new canvas: "center" (default), "top_left",
+    /// "top", "top_right", "left", "right", "bottom_left", "bottom" or
+    /// "bottom_right". E.g. "top" adds the new height below the painting.
+    pub anchor: Option<String>,
+}
+
+/// The anchor names of [`CanvasSizeArgs`], row by row from the top left.
+const ANCHORS: [[&str; 3]; 3] = [["top_left", "top", "top_right"], ["left", "center", "right"], ["bottom_left", "bottom", "bottom_right"]];
+
+/// The name of an anchor (-1, 0 or 1 on each axis).
+pub fn anchor_name((x, y): (i8, i8)) -> &'static str {
+    ANCHORS[(y.signum() + 1) as usize][(x.signum() + 1) as usize]
+}
+
+/// The anchor with this name.
+pub fn parse_anchor(name: &str) -> Option<(i8, i8)> {
+    (-1..=1).flat_map(|y| (-1..=1).map(move |x| (x, y))).find(|&a| anchor_name(a) == name)
 }
 
 /// Select a shape (canvas pixels). Painting, fill and clear then only work inside the selection.

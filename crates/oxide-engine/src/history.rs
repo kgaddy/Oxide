@@ -111,7 +111,7 @@ pub(crate) enum Edit {
         layer: usize,
         flags: LayerFlagSet,
     },
-    /// The painting was cropped (or the crop undone): its size, every layer and
+    /// The painting was cropped or its canvas resized (or that undone): its size, every layer and
     /// the selection changed at once. Holds the *other* size, layers and
     /// selection; flipping swaps them in.
     Resize {
@@ -119,6 +119,7 @@ pub(crate) enum Edit {
         height: usize,
         layers: Vec<Layer>,
         selection: Option<std::sync::Arc<Vec<f32>>>,
+        label: &'static str,
     },
     /// Several edits done as one step (e.g. Merge Down). Undone in reverse order.
     Batch {
@@ -174,7 +175,7 @@ impl Edit {
             Edit::Paper { .. } => "Paper color",
             Edit::Surface { .. } => "Paper texture",
             Edit::LayerFlags { .. } => "Layer lock",
-            Edit::Resize { .. } => "Crop",
+            Edit::Resize { label, .. } => label,
             Edit::Batch { label, .. } => label,
         }
     }

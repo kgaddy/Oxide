@@ -5,9 +5,11 @@ mod canvas_view;
 mod color_groups;
 pub use canvas_view::ViewXform;
 mod bench;
+mod canvas_size;
 mod crop;
 mod drying;
 mod export_dialog;
+mod file_dialogs;
 mod files;
 mod fill_tool;
 mod hatch;
@@ -156,6 +158,8 @@ pub struct OxideApp {
     saved_reference: Option<std::sync::Arc<Vec<u8>>>,
     /// An action waiting on the "Save changes?" dialog.
     pending: Option<PendingAction>,
+    /// The system's open or save dialog, while it's up.
+    file_dialog: Option<file_dialogs::OpenDialog>,
     /// "New group…" on a brush: (preset index, name typed so far) while the dialog is open.
     new_group: Option<(usize, String)>,
     /// The New / Rename color group dialog while it's open.
@@ -238,6 +242,8 @@ pub struct OxideApp {
     transform: Option<transform::TransformTool>,
     /// Crop (⌥⌘C), while it's active.
     crop: Option<crop::CropTool>,
+    /// Image → Canvas Size…, while its dialog is open.
+    canvas_size_dialog: Option<canvas_size::CanvasSizeDialog>,
     /// How long our code took to build the last frames (ms, smoothed), shown
     /// in the status bar so slowdowns are easy to spot.
     frame_ms: f32,
@@ -296,6 +302,8 @@ enum Command {
     Crop,
     /// Image → Crop to Selection.
     CropToSelection,
+    /// Image → Canvas Size…: room around the painting.
+    CanvasSize,
     NewLayer,
     DeleteLayer,
     MoveLayerUp,
@@ -487,6 +495,7 @@ impl OxideApp {
             pick_return: None,
             file_path: None,
             pending: None,
+            file_dialog: None,
             new_group: None,
             color_group_dialog: None,
             allow_close: false,
@@ -514,6 +523,7 @@ impl OxideApp {
             settings: Default::default(),
             transform: None,
             crop: None,
+            canvas_size_dialog: None,
             stabilizer: Default::default(),
             show_shortcuts: false,
             help: Default::default(),
@@ -590,8 +600,9 @@ impl OxideApp {
         self.record(if cut { oxide_commands::Command::Cut(Default::default()) } else { oxide_commands::Command::Copy(Default::default()) });
     }
 
-    /// ⌘V: paste on a new layer, then Transform to place it. Our own copy
-    /// keeps its wetness and thickness; an image from another app comes in centered.
+    /// ⌘V: paste onto the current layer, floating in Transform until it's
+    /// placed. Our own copy keeps its wetness and thickness; an image from
+    /// another app comes in centered.
     fn paste(&mut self) {
         let system = arboard::Clipboard::new().and_then(|mut c| c.get_image()).ok();
         // Our own copy, if the Mac clipboard still holds it (or holds no image).
@@ -603,28 +614,15 @@ impl OxideApp {
         if ours.is_none() && system.is_none() {
             return self.info("Nothing to paste (copy something, or an image in another app).");
         }
-        // Deselect first, so the transform frames the pasted paint and undo
-        // goes Transform → Paste → Deselect.
-        self.document.deselect();
-        match (ours, system) {
-            (Some(clip), _) => {
-                self.document.paste(&clip);
-                let deselect = oxide_commands::command::SelectionArgs { action: "none".into(), radius: None };
-                self.record(oxide_commands::Command::Selection(deselect));
-                self.record(oxide_commands::Command::Paste(Default::default()));
-            }
-            (None, Some(img)) => {
-                if !self.document.paste_image(img.width, img.height, &img.bytes) {
-                    return self.error("The clipboard image couldn't be read.");
-                }
-                self.with_recorder(|r, _, doc| {
-                    r.comment("(an image from another app was pasted here; not recorded)");
-                    r.snapshot(doc);
-                });
-            }
+        let (floating, source) = match (ours, system) {
+            (Some(clip), _) => (self.document.begin_paste(&clip).map(Into::into), transform::Placing::OwnCopy),
+            (None, Some(img)) => (self.document.begin_paste_image(img.width, img.height, &img.bytes), transform::Placing::OtherApp),
             (None, None) => unreachable!("checked above"),
+        };
+        match floating {
+            Ok(frame) => self.start_placing(frame, source),
+            Err(e) => self.info(e),
         }
-        self.start_transform();
     }
 
     /// Merge Down, warning when the layer's blend mode can't survive it.
@@ -699,7 +697,7 @@ impl OxideApp {
 
     /// Re-upload only the part of the painting that changed since last frame.
     fn upload_changes(&mut self) {
-        // Cropped (or a crop undone): what was in progress belonged to the old size.
+        // Cropped or the canvas resized (or that undone): what was in progress belonged to the old size.
         if !self.texture.fits(&self.document) {
             self.stroke_preview = None;
             self.water_preview = None;
@@ -765,10 +763,10 @@ impl OxideApp {
             Command::Open => self.request(PendingAction::Open, ctx),
             Command::Quit => self.request(PendingAction::Quit, ctx),
             Command::Save => {
-                self.save();
+                self.save(None, ctx);
             }
             Command::SaveAs => {
-                self.save_as();
+                self.save_as(None);
             }
             Command::SaveIteration => {
                 self.save_iteration();
@@ -776,7 +774,7 @@ impl OxideApp {
             Command::ImportImage => self.import_image(),
             Command::ImportLayers => self.import_layers(),
             Command::ImportScript => self.import_script(),
-            Command::ImportBrushes => self.import_tips(ctx, false),
+            Command::ImportBrushes => self.import_tips(false),
             Command::OpenReference => self.open_reference_image(),
             Command::Export => self.export_dialog.open = true,
             Command::Undo => self.document.undo(),
@@ -799,6 +797,7 @@ impl OxideApp {
             Command::Transform => self.start_transform(),
             Command::Crop => self.start_crop(),
             Command::CropToSelection => self.crop_to_selection(),
+            Command::CanvasSize => self.start_canvas_size(),
             Command::NewLayer => self.document.add_layer(),
             Command::DeleteLayer => {
                 if self.document.layers().len() > 1 {
@@ -927,7 +926,7 @@ impl OxideApp {
         // Ignore menu picks while a dialog is up (except Quit), like the in-window menus.
         let dialog_open = self.modal_open();
         for command in chosen {
-            if !dialog_open || command == Command::Quit {
+            if !dialog_open || (command == Command::Quit && self.file_dialog.is_none()) {
                 self.run(command, ctx);
             }
         }
@@ -1264,7 +1263,12 @@ impl eframe::App for OxideApp {
         // Files dropped on the window, or sent by Finder (double-click, Open With).
         let mut arrived: Vec<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        arrived.extend(crate::open_files::take());
+        if self.file_dialog.is_some() {
+            // Busy: nothing can be dropped now, and what Finder sent waits.
+            arrived.clear();
+        } else {
+            arrived.extend(crate::open_files::take());
+        }
         if !arrived.is_empty() && self.pending.is_none() {
             self.open_files(arrived, &ctx);
         }
@@ -1309,6 +1313,7 @@ impl eframe::App for OxideApp {
         self.mixing_palette_window(&ctx);
         self.transform_window(&ctx);
         self.crop_window(&ctx);
+        self.canvas_size_window(&ctx);
         self.reference_window(&ctx);
         self.shortcuts_window(&ctx);
         self.help_window(&ctx);
@@ -1318,6 +1323,7 @@ impl eframe::App for OxideApp {
         self.export_dialog(&ctx);
         self.import_layers_window(&ctx);
         self.pending_dialog(&ctx);
+        self.file_dialog_frame(&ctx);
 
         // Slider drags (opacity, paper color) become one undo step: close the
         // step once the mouse button is up.
@@ -1339,7 +1345,13 @@ impl eframe::App for OxideApp {
 impl OxideApp {
     /// Is a dialog up that blocks menus and shortcuts?
     fn modal_open(&self) -> bool {
-        self.pending.is_some() || self.new_artwork.open || self.select_canvas.open || self.export_dialog.open || self.import_layers_dialog.is_open()
+        self.pending.is_some()
+            || self.file_dialog.is_some()
+            || self.new_artwork.open
+            || self.select_canvas.open
+            || self.export_dialog.open
+            || self.import_layers_dialog.is_open()
+            || self.canvas_size_dialog.is_some()
     }
 
     /// Holding ⌥ over the canvas turns any tool (but Select) into the Picker until you let go.

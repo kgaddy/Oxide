@@ -770,10 +770,168 @@ fn copy_paste_and_moving_just_the_selection() {
     assert_eq!(doc.composite_pixel(10, 10), Some(Color::WHITE));
     assert!(cut.rgba8().as_chunks::<4>().0.iter().any(|p| p == &[255, 0, 0, 255]), "the clipboard image has the red");
 
-    // An image from the system clipboard is centered on a new layer.
-    assert!(!doc.paste_image(3, 1, &[0, 0, 255, 255, 0, 0, 255, 255]), "wrong size: refused");
-    assert!(doc.paste_image(2, 1, &[0, 0, 255, 255, 0, 0, 255, 255]));
-    assert_eq!(doc.layers().last().unwrap().canvas.pixel(29, 9), Some(Color::rgb(0.0, 0.0, 1.0)));
+    // An image from the system clipboard is centered on the current layer.
+    assert!(doc.begin_paste_image(3, 1, &[0, 0, 255, 255, 0, 0, 255, 255]).is_err(), "wrong size: refused");
+    assert!(doc.begin_paste_image(2, 1, &[0, 0, 255, 255, 0, 0, 255, 255]).is_ok());
+    assert!(doc.apply_transform());
+    assert_eq!(doc.layers().len(), 1);
+    assert_eq!(doc.layers()[0].canvas.pixel(29, 9), Some(Color::rgb(0.0, 0.0, 1.0)));
+}
+
+#[test]
+fn paste_floats_over_the_current_layer_until_placed() {
+    let mut doc = Document::new(60, 20, Color::WHITE);
+    paint_dot(&mut doc, 10.0, 10.0, RED);
+    doc.select(&SelectShape::Rect { x0: 0.0, y0: 0.0, x1: 25.0, y1: 20.0 }, SelectMode::Replace);
+    let clip = doc.copy_selected().unwrap();
+    // Paste onto another layer, which has a dot of its own.
+    doc.add_layer();
+    paint_dot(&mut doc, 10.0, 10.0, Color::BLACK);
+    let state = doc.state_id();
+
+    // Cancel: nothing happened, and the selection is back.
+    doc.begin_paste(&clip).unwrap();
+    assert_eq!(doc.layers()[1].canvas.pixel(10, 10), Some(RED), "shown right away");
+    assert!(doc.selection().is_none());
+    doc.undo();
+    assert_eq!(doc.layers()[1].canvas.pixel(10, 10), Some(Color::BLACK));
+    assert_eq!(doc.selection_bounds(), Some(Region::new(0, 0, 25, 20)));
+    assert_eq!(doc.state_id(), state);
+
+    // Move it and place it: same layer, what was under it is untouched.
+    doc.begin_paste(&clip).unwrap();
+    doc.preview_transform(&Transform { dx: 30.0, ..Transform::default() });
+    assert!(doc.apply_transform());
+    assert_eq!((doc.layers().len(), doc.active_index()), (2, 1));
+    assert_eq!(doc.layers()[1].canvas.pixel(40, 10), Some(RED), "moved");
+    assert_eq!(doc.layers()[1].canvas.pixel(10, 10), Some(Color::BLACK), "the layer's own paint stayed");
+    assert_eq!(doc.undo_description(), Some("Paste"));
+    // One undo step for the paint and the selection.
+    doc.undo();
+    assert_eq!(doc.state_id(), state);
+    assert_eq!(doc.layers()[1].canvas.pixel(40, 10).unwrap().a, 0.0);
+    assert!(doc.selection().is_some());
+    doc.redo();
+    assert_eq!(doc.layers()[1].canvas.pixel(40, 10), Some(RED));
+    assert!(doc.selection().is_none());
+
+    // Placed without moving it still pastes.
+    doc.begin_paste(&clip).unwrap();
+    assert!(doc.apply_transform());
+    assert_eq!(doc.layers()[1].canvas.pixel(10, 10), Some(RED));
+
+    doc.set_lock_transparency(1, true);
+    assert!(doc.begin_paste(&clip).is_err());
+}
+
+#[test]
+fn a_small_paste_keeps_only_its_own_part_for_undo() {
+    // Whole-layer undo steps would be about 380 MB each here: the third one
+    // used to push everything older out of the history.
+    let mut doc = Document::new(2480, 3508, Color::WHITE);
+    doc.rename_layer(0, "First".into());
+    let red = [255u8, 0, 0, 255].repeat(100);
+    for i in 0..4 {
+        doc.begin_paste_image(10, 10, &red).unwrap();
+        doc.preview_transform(&Transform { dx: i as f32 * 100.0, ..Transform::default() });
+        assert!(doc.apply_transform());
+    }
+    let at = |doc: &Document, i: usize| doc.layers()[0].canvas.pixel(1240 + i * 100, 1754).unwrap().a;
+    for i in (0..4).rev() {
+        assert_eq!((at(&doc, i), doc.undo_description()), (1.0, Some("Paste")));
+        doc.undo();
+        assert_eq!(at(&doc, i), 0.0);
+    }
+    assert_eq!(doc.undo_description(), Some("Rename layer"), "older steps are still there");
+    doc.redo();
+    assert_eq!(at(&doc, 0), 1.0);
+}
+
+#[test]
+fn a_paste_placed_off_the_canvas_changes_no_paint() {
+    let mut doc = Document::new(60, 20, Color::WHITE);
+    let red = [255u8, 0, 0, 255].repeat(4);
+    let off = Transform { dx: 500.0, ..Transform::default() };
+    let state = doc.state_id();
+    doc.begin_paste_image(2, 2, &red).unwrap();
+    doc.preview_transform(&off);
+    assert!(!doc.apply_transform());
+    assert_eq!(doc.state_id(), state, "nothing to undo");
+    // It still drops the selection, which undo brings back.
+    doc.select(&SelectShape::Rect { x0: 0.0, y0: 0.0, x1: 9.0, y1: 9.0 }, SelectMode::Replace);
+    doc.begin_paste_image(2, 2, &red).unwrap();
+    doc.preview_transform(&off);
+    assert!(doc.apply_transform());
+    assert!(doc.selection().is_none());
+    doc.undo();
+    assert!(doc.selection().is_some());
+}
+
+/// Previews only redraw the part that changed, so many small steps (off the
+/// canvas and back, rotated, at rest) must end up exactly like one big one.
+#[test]
+fn dragging_in_steps_looks_the_same_as_one_step() {
+    let t = |dx: f32, dy: f32, sx: f32, rotation: f32| Transform { dx, dy, sx, rotation, ..Transform::default() };
+    let steps =
+        [t(5.0, 0.0, 1.0, 0.0), t(200.0, 0.0, 1.0, 0.0), t(-300.0, 9.0, 1.0, 0.0), t(3.0, 4.0, -1.5, 40.0), Transform::default(), t(12.0, 6.0, 0.4, 70.0)];
+    for case in ["whole layer", "selection", "paste"] {
+        let start = || {
+            let mut doc = Document::new(80, 50, Color::WHITE);
+            let brush = Brush { radius: 7.0, impasto: 1.0, loading: 1.0, wet_medium: true, color: RED, ..Brush::default() };
+            doc.begin_stroke();
+            let mut stroke = Stroke::begin(doc.active_canvas(), &brush, DabMode::Paint, 20.0, 20.0);
+            stroke.line_to(doc.active_canvas(), &brush, 45.0, 30.0);
+            doc.end_stroke();
+            paint_dot(&mut doc, 30.0, 22.0, Color::BLACK);
+            if case != "whole layer" {
+                doc.select(&SelectShape::Ellipse { x0: 12.0, y0: 10.0, x1: 40.0, y1: 35.0 }, SelectMode::Replace);
+            }
+            if case == "paste" {
+                let clip = doc.copy_selected().unwrap();
+                doc.begin_paste(&clip).unwrap();
+            } else {
+                doc.begin_transform().unwrap();
+            }
+            doc
+        };
+        let mut dragged = start();
+        dragged.take_dirty();
+        let mut screen = dragged.composite_rgba8(dragged.bounds());
+        for (i, step) in steps.iter().enumerate() {
+            dragged.preview_transform(step);
+            // Redraw only what it says changed, like the app does.
+            if let Some(r) = dragged.take_dirty() {
+                let part = dragged.composite_rgba8(r);
+                for y in 0..r.height() {
+                    let to = ((r.y0 + y) * 80 + r.x0) * 4;
+                    screen[to..to + r.width() * 4].copy_from_slice(&part[y * r.width() * 4..(y + 1) * r.width() * 4]);
+                }
+            }
+            let mut direct = start();
+            direct.preview_transform(step);
+            let (a, b) = (dragged.layers()[0].canvas.buffers(), direct.layers()[0].canvas.buffers());
+            assert!(a.dry == b.dry && a.wet == b.wet, "{case}, step {i}: paint");
+            assert!(a.relief == b.relief && a.wet_relief == b.wet_relief && a.water == b.water, "{case}, step {i}: thickness, water");
+            assert!(screen == direct.composite_rgba8(direct.bounds()), "{case}, step {i}: on screen");
+        }
+        let before = start().layers()[0].canvas.buffers();
+        dragged.cancel_transform();
+        if case != "paste" {
+            assert!(dragged.layers()[0].canvas.buffers().dry == before.dry, "{case}: cancel puts it back");
+        }
+    }
+}
+
+#[test]
+fn dry_paint_pasted_over_wet_paint_covers_it() {
+    let mut doc = Document::new(60, 20, Color::WHITE);
+    let n = 60 * 20;
+    doc.layers[0].canvas.set_pixels(vec![[0.0; 4]; n], Some(vec![[0.0, 0.0, 0.0, 1.0]; n]));
+    doc.begin_paste_image(2, 1, &[255, 0, 0, 255, 255, 0, 0, 255]).unwrap();
+    assert!(doc.apply_transform());
+    assert_eq!(doc.layers()[0].canvas.pixel(29, 9), Some(RED));
+    assert_eq!(doc.layers()[0].canvas.pixel(5, 5), Some(Color::BLACK));
+    assert!(doc.layers()[0].canvas.has_wet_paint(), "the rest stays wet");
 }
 
 #[test]
@@ -1276,6 +1434,50 @@ fn crop_keeps_the_part_inside_and_undoes() {
 }
 
 #[test]
+fn a_bigger_canvas_keeps_the_paint_and_undoes() {
+    let mut doc = Document::new(20, 10, Color::WHITE);
+    paint_dot(&mut doc, 12.0, 5.0, Color::BLACK);
+    doc.select(&SelectShape::Rect { x0: 5.0, y0: 2.0, x1: 15.0, y1: 8.0 }, SelectMode::Replace);
+    assert!(doc.add_mask());
+    doc.set_lock_transparency(0, true);
+    let dot = doc.layers()[0].canvas.read_region(Region::new(0, 0, 20, 10));
+    let before = doc.state_id();
+
+    assert!(!doc.resize_canvas(20, 10, (0, 0)), "already that size");
+    assert!(!doc.resize_canvas(0, 10, (0, 0)), "empty");
+    assert!(doc.resize_canvas(30, 24, (0, 1)), "centered across, at the bottom");
+    assert_eq!((doc.width(), doc.height()), (30, 24));
+    assert_eq!(doc.undo_description(), Some("Canvas size"));
+    let layer = &doc.layers()[0];
+    let moved = layer.canvas.read_region(Region::new(5, 14, 25, 24));
+    assert_eq!((moved.dry, moved.wet, moved.relief), (dot.dry, dot.wet, dot.relief), "the paint is the same, 5 right and 14 down");
+    assert_eq!(layer.canvas.pixel(2, 2).unwrap().a, 0.0, "new room is empty");
+    assert!(layer.lock_transparency());
+    // Mask and selection move along; the new room is unmasked and unselected.
+    let (mask, sel) = (&layer.mask.as_ref().unwrap().data, doc.selection().unwrap());
+    assert_eq!((mask.len(), sel.len()), (720, 720));
+    assert_eq!((mask[0], sel[0]), (1.0, 0.0));
+    let (inside, outside) = (18 * 30 + 15, 18 * 30 + 6);
+    assert_eq!((mask[inside], sel[inside]), (1.0, 1.0));
+    assert_eq!((mask[outside], sel[outside]), (0.0, 0.0));
+
+    doc.undo();
+    assert_eq!((doc.width(), doc.height()), (20, 10));
+    assert_eq!(doc.state_id(), before);
+    doc.redo();
+    assert_eq!((doc.width(), doc.height()), (30, 24));
+}
+
+#[test]
+fn canvas_size_can_grow_one_side_and_cut_the_other() {
+    let mut doc = Document::new(20, 10, Color::WHITE);
+    paint_dot(&mut doc, 12.0, 5.0, Color::BLACK);
+    assert!(doc.resize_canvas(10, 20, (1, -1)), "keeps the right side and the top");
+    assert_eq!((doc.width(), doc.height()), (10, 20));
+    assert_eq!(doc.composite_pixel(2, 5), Some(Color::BLACK));
+}
+
+#[test]
 fn crop_refuses_empty_or_whole_and_clamps() {
     let mut doc = Document::new(20, 10, Color::WHITE);
     assert!(!doc.crop(Region::new(5, 5, 5, 9)), "empty");
@@ -1404,4 +1606,66 @@ fn only_one_tracing_layer_after_import() {
     assert!(doc.layers()[1].tracing, "kept: there was none");
     doc.import_layers(&src, &[0]).unwrap();
     assert!(!doc.layers()[2].tracing && doc.layers()[2].locked, "not a second tracing layer (still locked)");
+}
+
+/// A 40×10 image: the left half red, the right half blue.
+fn wide_image() -> Vec<u8> {
+    (0..400).flat_map(|i| if i % 40 < 20 { [255u8, 0, 0, 255] } else { [0, 0, 255, 255] }).collect()
+}
+
+#[test]
+fn an_image_bigger_than_the_canvas_can_be_scaled_to_fit_or_fill() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let mut doc = Document::new(20, 20, Color::WHITE);
+    let state = doc.state_id();
+    let frame = doc.begin_import_image("Wide", 40, 10, &wide_image()).unwrap();
+    assert_eq!(frame, Frame { x0: -10, y0: 5, x1: 30, y1: 15 }, "the whole image, past the edges");
+
+    // Fit: all of it shows, both ends too.
+    let fit = Transform::default().fitted(frame, 20, 20, false);
+    assert_eq!((fit.sx, fit.sy), (0.5, 0.5));
+    doc.preview_transform(&fit);
+    let at = |doc: &Document, x, y| doc.layers()[1].canvas.pixel(x, y).unwrap();
+    assert_eq!((at(&doc, 1, 10), at(&doc, 18, 10)), (RED, blue));
+    assert_eq!((at(&doc, 10, 6).a, at(&doc, 10, 13).a), (0.0, 0.0), "empty above and below");
+    // Fill: covers the canvas top to bottom.
+    doc.preview_transform(&Transform::default().fitted(frame, 20, 20, true));
+    assert_eq!((at(&doc, 5, 1), at(&doc, 15, 18)), (RED, blue));
+    // Actual size, moved: what was off the canvas comes into view.
+    doc.preview_transform(&Transform { dx: 10.0, ..Transform::default() });
+    assert_eq!((at(&doc, 0, 10), at(&doc, 19, 10)), (RED, RED));
+
+    // Cancel: no layer, nothing to undo.
+    doc.undo();
+    assert_eq!((doc.layers().len(), doc.active_index(), doc.state_id()), (1, 0, state));
+
+    // Apply: the layer and its paint are one undo step.
+    doc.begin_import_image("Wide", 40, 10, &wide_image()).unwrap();
+    doc.preview_transform(&fit);
+    assert!(doc.apply_transform());
+    assert_eq!(doc.undo_description(), Some("Import image"));
+    doc.undo();
+    assert_eq!((doc.layers().len(), doc.state_id()), (1, state));
+    doc.redo();
+    assert_eq!((doc.layers()[1].name.as_str(), at(&doc, 1, 10), at(&doc, 18, 10)), ("Wide", RED, blue));
+}
+
+#[test]
+fn a_pasted_image_bigger_than_the_canvas_keeps_all_of_it() {
+    let mut doc = Document::new(20, 20, Color::WHITE);
+    let frame = doc.begin_paste_image(40, 10, &wide_image()).unwrap();
+    doc.preview_transform(&Transform::default().fitted(frame, 20, 20, false));
+    assert!(doc.apply_transform());
+    let canvas = &doc.layers()[0].canvas;
+    assert_eq!((canvas.pixel(1, 10), canvas.pixel(18, 10)), (Some(RED), Some(Color::rgb(0.0, 0.0, 1.0))));
+}
+
+#[test]
+fn importing_an_image_leaves_the_selection_alone() {
+    let mut doc = Document::new(20, 20, Color::WHITE);
+    doc.select(&SelectShape::Rect { x0: 0.0, y0: 0.0, x1: 5.0, y1: 5.0 }, SelectMode::Replace);
+    doc.begin_import_image("Wide", 40, 10, &wide_image()).unwrap();
+    doc.apply_transform();
+    assert_eq!(doc.selection_bounds(), Some(Region::new(0, 0, 5, 5)));
+    assert_eq!(doc.layers()[1].canvas.pixel(19, 10), Some(Color::rgb(0.0, 0.0, 1.0)), "all of it lands, not just the selected part");
 }

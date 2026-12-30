@@ -21,7 +21,8 @@ use crate::tools::{DEFAULT_DRYING, SWATCHES, Tool, ToolState, WaterMode};
 use crate::user_palettes;
 
 /// Safety limits so a runaway caller can't freeze or exhaust the machine.
-pub const MAX_SIDE: u32 = 8192;
+/// (The app's dialogs use this one too, so what's recorded there can be replayed.)
+pub const MAX_SIDE: u32 = 16_384;
 pub const MAX_POINTS: usize = 10_000;
 
 /// What a command returns.
@@ -245,9 +246,19 @@ impl Session {
                 let c = self.clip.as_ref().expect("just set");
                 Ok(Output::Text(format!("Cut {} × {} px", c.w, c.h)))
             }
-            Command::Paste(_) => {
-                let clip = self.clip.clone().ok_or("Nothing copied yet (copy or cut first).")?;
-                self.document.paste(&clip);
+            Command::Paste(a) => {
+                let clip = self.clip.as_ref().ok_or("Nothing copied yet (copy or cut first).")?;
+                if a.current_layer.unwrap_or(false) {
+                    let (t, fit) = transform_args(&a.place.unwrap_or_default())?;
+                    let bounds = self.document.begin_paste(clip)?;
+                    let t = fit.map_or(t, |fill| t.fitted(bounds, self.document.width(), self.document.height(), fill));
+                    self.document.preview_transform(&t);
+                    self.document.apply_transform();
+                } else if a.place.is_some() {
+                    return Err("place needs current_layer: true (for a new layer, use transform_layer after pasting).".into());
+                } else {
+                    self.document.paste(clip);
+                }
                 Ok(Output::Json(self.layers_json()))
             }
             Command::Select(a) => self.select(a),
@@ -337,6 +348,7 @@ impl Session {
             }
             Command::TransformLayer(a) => self.transform_layer(a),
             Command::Crop(a) => self.crop(a),
+            Command::CanvasSize(a) => self.canvas_size(a),
             Command::Dry(a) => {
                 if a.all.unwrap_or(false) {
                     self.document.dry_all();
@@ -843,6 +855,24 @@ impl Session {
         Ok(Output::Text(format!("Hatched {} lines with {}", lines.len(), self.tool.label())))
     }
 
+    fn canvas_size(&mut self, a: CanvasSizeArgs) -> R {
+        let (w, h) = (self.document.width(), self.document.height());
+        if a.width.is_none() && a.height.is_none() {
+            return Err("Give the new width and/or height in pixels.".into());
+        }
+        if [a.width, a.height].into_iter().flatten().any(|v| !(16..=MAX_SIDE).contains(&v)) {
+            return Err(format!("Width and height must be 16–{MAX_SIDE} pixels."));
+        }
+        let name = a.anchor.as_deref().unwrap_or("center");
+        let anchor = parse_anchor(name)
+            .ok_or_else(|| format!("Unknown anchor: {name} (center, top_left, top, top_right, left, right, bottom_left, bottom, bottom_right)."))?;
+        let (nw, nh) = (a.width.map_or(w, |v| v as usize), a.height.map_or(h, |v| v as usize));
+        if !self.document.resize_canvas(nw, nh, anchor) {
+            return Err(format!("The canvas is already {w} × {h} px."));
+        }
+        Ok(Output::Text(format!("Canvas resized from {w} × {h} to {nw} × {nh} px (painting: {name}).")))
+    }
+
     fn crop(&mut self, a: CropArgs) -> R {
         let (w, h) = (self.document.width(), self.document.height());
         let done = if a.selection.unwrap_or(false) {
@@ -865,25 +895,7 @@ impl Session {
     }
 
     fn transform_layer(&mut self, a: TransformLayerArgs) -> R {
-        let fit = match a.fit.as_deref() {
-            None => None,
-            Some("fit") => Some(false),
-            Some("fill") => Some(true),
-            Some(other) => return Err(format!("fit must be \"fit\" or \"fill\", not \"{other}\".")),
-        };
-        let scale = a.scale.unwrap_or(1.0);
-        let (sx, sy) = (a.scale_x.unwrap_or(scale), a.scale_y.unwrap_or(scale));
-        if !(0.01..=50.0).contains(&sx) || !(0.01..=50.0).contains(&sy) {
-            return Err("Scale must be 0.01–50.".into());
-        }
-        let flip = |on: Option<bool>| if on.unwrap_or(false) { -1.0 } else { 1.0 };
-        let t = Transform {
-            dx: a.move_x.unwrap_or(0.0),
-            dy: a.move_y.unwrap_or(0.0),
-            sx: sx * flip(a.flip_horizontal),
-            sy: sy * flip(a.flip_vertical),
-            rotation: a.rotation.unwrap_or(0.0),
-        };
+        let (t, fit) = transform_args(&a)?;
         let done = self.document.transform_layer(t, fit)?;
         Ok(Output::Text(format!(
             "Transformed: moved {:.0}, {:.0} px, scaled {:.0}% × {:.0}%, rotated {:.1}°",
@@ -941,12 +953,16 @@ impl Session {
     fn import_image(&mut self, a: ImportImageArgs) -> R {
         let path = PathBuf::from(&a.path);
         let reference = a.reference.unwrap_or(false);
+        if reference && a.place.is_some() {
+            return Err("place doesn't work with reference: true (reference photos are scaled to fit).".into());
+        }
         let (w, h) = (self.document.width(), self.document.height());
-        let pixels = crate::import::image_layer_pixels(&path, w, h, reference)?;
+        let (t, fit) = transform_args(&a.place.unwrap_or_default())?;
+        let img = if reference { crate::import::load_image_fitted(&path, w, h)? } else { crate::import::load_image(&path)? };
         let name = a.name.unwrap_or_else(|| path.file_stem().map_or("Image".into(), |s| s.to_string_lossy().into_owned()));
-        let mut layer = self.document.new_layer(&name);
-        layer.canvas.set_pixels(pixels, None);
-        self.document.insert_layer(layer);
+        let frame = self.document.begin_import_image(&name, img.width() as usize, img.height() as usize, &img)?;
+        self.document.preview_transform(&fit.map_or(t, |fill| t.fitted(frame, w, h, fill)));
+        self.document.apply_transform();
         if reference {
             let i = self.document.active_index();
             self.document.set_tracing(i, true);
@@ -1288,18 +1304,44 @@ pub const DESCRIBE: &str = "Oxide is a natural-media painting app (oils & acryli
 - Watercolor: set_tool watercolor lays transparent washes (opacity = how strong the pigment is; 0.3–0.6 for washes). Each stroke settles when it ends: pigment spreads through its water and keeps a crisp, slightly darker edge where the water stops (set_brush water 0–1 = how far it spreads and bleeds, edge_darkening 0–1, granulation 0–1 = pigment settling into the paper grain, best on rough or cold_press paper). The paper stays wet: strokes into a wet wash bleed into it (wet-in-wet). set_paint_mode water paints clear water (re-wets and softens dried paint, spreads and lightens wet paint), lift takes color off (wet paint easily, dried paint gently), paint goes back to pigment. Scripts don't dry by themselves: let_dry seconds (with a 30 s drying time by default) dries washes; at about half dry (let_dry 15) water dropped in makes a backrun (a pale bloom with a dark, ragged rim); fully dry (dry, or let_dry 30) the next wash glazes over it (blue over yellow = green). Use a big, soft-ish brush and broad zig-zag strokes for a flat wash.
 - Fill (paint bucket): fill x, y fills the connected area around the point with the current color, bounded by everything you see (lines on any visible layer stop it); the paint goes on the current layer, so ink lines on one layer and fills on a layer below work. tolerance 0–1 (default 0.2) lets similar colors in; grow 0–10 px (default 1) tucks the fill under soft line edges; wet: true lays wet paint you can blend into with oils; inside the selection only, if there is one.
 - Selections: select (rect / ellipse box, or lasso points; mode replace / add / subtract / intersect) limits painting, fill and clear to that area; selection action all / none / invert / feather / fill / clear. info shows the selection's bounds.
-- copy / cut (the selected part of the current layer, or all of it) and paste (a new layer, same place). With a selection, transform_layer moves only the selected paint (and the selection with it).
+- copy / cut (the selected part of the current layer, or all of it) and paste (a new layer, same place; current_layer: true pastes onto the current layer instead, and place moves / scales / rotates just the pasted paint, e.g. place: {move_x: 200}). With a selection, transform_layer moves only the selected paint (and the selection with it).
 - Blend modes (set_layer blend: multiply for shadow glazes, screen / color_dodge for light, overlay / soft_light for contrast, color to tint, luminosity for values; normal = back to covering).
 - Layer groups: group_layer puts the current layer in a new group; move_layer at a group's edge moves a layer into or out of it (add_layer inside a group joins it); set_group name / opacity (fades the group as one picture) / visible; ungroup keeps the layers. info shows each layer's group.
 - Lock transparency (set_layer lock_transparency: true) = paint only where the layer already has paint: recolor or shade finished shapes without spilling outside them.
-- transform_layer moves, scales, rotates or flips the current layer's paint (fit: \"fit\"/\"fill\" sizes an imported image to the canvas).
+- transform_layer moves, scales, rotates or flips the current layer's paint (fit: \"fit\"/\"fill\" sizes it to the canvas). import_image puts an image on a new layer at its own size; if it may be bigger than the canvas, add place: {fit: \"fit\"} to get all of it (what's outside the canvas is cut off for good).
 - crop cuts the whole painting down to a box (x0, y0, x1, y1) or to the selection's box (selection: true): every layer keeps just that part and the canvas becomes that size (one undo step).
+- canvas_size makes the canvas bigger without scaling the paint (width and/or height; anchor = where the painting sits, default center; \"top\" adds the new height below it): the new room is empty paper on every layer. Coordinates shift when room is added at the left or top (one undo step).
 - Reference photos: import_image with reference: true puts the photo on a locked tracing layer and adds a layer above to paint on. Every stroke then takes its color from the photo where the stroke starts (so place each stroke's first point on the color you want). pick_color with from: \"reference\" reads the photo's exact color. Hide the tracing layer (set_layer visible: false) to judge your painting on its own; tracing still works while hidden.
 - Mixing palette (640×400): palette_add_swatch, stroke with target \"palette\", palette_pick, palette_notes, snapshot target \"palette\".
 - The user's saved palettes: list_palettes gives their saved mixing palettes (name + notes) and their color groups (named sets of hex colors from the Color panel). load_palette name: \"<name>\" makes a saved mixing palette the current one (then snapshot target \"palette\" and palette_pick); use color group hexes directly with set_color, set_multicolor or palette_add_swatch. Prefer the user's own palettes when they ask for \"my colors\".
 - Every change is one undo step (undo / redo). Use snapshot to SEE the result before deciding the next strokes.
 - open also imports .reb paintings (layers, wet paint, thickness); save the result as .oxide.
 - Save as .oxide (keeps layers, wet paint, palette); export to png/jpeg/bmp/tiff/webp/psd.";
+
+/// The transform the arguments ask for, and `fit` (Some(false) = fit inside
+/// the canvas, Some(true) = fill it).
+fn transform_args(a: &TransformLayerArgs) -> Result<(Transform, Option<bool>), String> {
+    let fit = match a.fit.as_deref() {
+        None => None,
+        Some("fit") => Some(false),
+        Some("fill") => Some(true),
+        Some(other) => return Err(format!("fit must be \"fit\" or \"fill\", not \"{other}\".")),
+    };
+    let scale = a.scale.unwrap_or(1.0);
+    let (sx, sy) = (a.scale_x.unwrap_or(scale), a.scale_y.unwrap_or(scale));
+    if !(0.01..=50.0).contains(&sx) || !(0.01..=50.0).contains(&sy) {
+        return Err("Scale must be 0.01–50.".into());
+    }
+    let flip = |on: Option<bool>| if on.unwrap_or(false) { -1.0 } else { 1.0 };
+    let t = Transform {
+        dx: a.move_x.unwrap_or(0.0),
+        dy: a.move_y.unwrap_or(0.0),
+        sx: sx * flip(a.flip_horizontal),
+        sy: sy * flip(a.flip_vertical),
+        rotation: a.rotation.unwrap_or(0.0),
+    };
+    Ok((t, fit))
+}
 
 #[cfg(test)]
 mod tests {
@@ -1308,6 +1350,44 @@ mod tests {
     fn run(s: &mut Session, json: &str) -> Output {
         let command: Command = serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"));
         s.execute(command).unwrap_or_else(|e| panic!("{json}: {e}"))
+    }
+
+    #[test]
+    fn paste_onto_the_current_layer_and_place_it() {
+        let mut s = Session::default();
+        run(&mut s, r##"{"command": "new_painting", "width": 100, "height": 60}"##);
+        run(&mut s, r##"{"command": "select", "x0": 10, "y0": 10, "x1": 30, "y1": 30}"##);
+        run(&mut s, r##"{"command": "set_color", "hex": "#FF0000"}"##);
+        run(&mut s, r##"{"command": "selection", "action": "fill"}"##);
+        run(&mut s, r##"{"command": "copy"}"##);
+        run(&mut s, r##"{"command": "paste", "current_layer": true, "place": {"move_x": 50}}"##);
+        assert_eq!(s.document.layers().len(), 1);
+        let alpha = |s: &Session, x| s.document.layers()[0].canvas.pixel(x, 20).unwrap().a;
+        assert_eq!((alpha(&s, 20), alpha(&s, 45), alpha(&s, 70)), (1.0, 0.0, 1.0));
+        // Without arguments: a new layer, as before.
+        run(&mut s, r##"{"command": "paste"}"##);
+        assert_eq!(s.document.layers().len(), 2);
+    }
+
+    #[test]
+    fn canvas_size_command() {
+        let mut s = Session::new(Document::new(300, 200, Color::WHITE));
+        for bad in
+            [r#"{"command": "canvas_size"}"#, r#"{"command": "canvas_size", "width": 17000}"#, r#"{"command": "canvas_size", "width": 400, "anchor": "up"}"#]
+        {
+            assert!(s.execute(serde_json::from_str(bad).unwrap()).is_err(), "{bad}");
+        }
+        run(&mut s, r#"{"command": "canvas_size", "width": 400}"#);
+        assert_eq!((s.document.width(), s.document.height()), (400, 200));
+        run(&mut s, r#"{"command": "canvas_size", "height": 500, "anchor": "top"}"#);
+        assert_eq!((s.document.width(), s.document.height()), (400, 500));
+        run(&mut s, r#"{"command": "undo"}"#);
+        assert_eq!((s.document.width(), s.document.height()), (400, 200));
+        for y in -1..=1 {
+            for x in -1..=1 {
+                assert_eq!(parse_anchor(anchor_name((x, y))), Some((x, y)));
+            }
+        }
     }
 
     #[test]
@@ -1507,6 +1587,15 @@ mod tests {
         let Output::Text(c) = run(&mut s, r##"{"command": "pick_color", "x": 20, "y": 4}"##) else { panic!() };
         assert!(c.contains("#00FF00"), "fitted image covers the middle: {c}");
         run(&mut s, r##"{"command": "transform_layer", "move_x": 30}"##);
+
+        // An image bigger than the canvas, placed so all of it shows.
+        let big = dir.join("big.png");
+        image::RgbaImage::from_fn(256, 128, |x, _| if x < 128 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }).save(&big).unwrap();
+        run(&mut s, &serde_json::json!({"command": "import_image", "path": big, "place": {"fit": "fit"}}).to_string());
+        for (x, hex) in [(2, "#FF0000"), (61, "#0000FF")] {
+            let Output::Text(c) = run(&mut s, &serde_json::json!({"command": "pick_color", "x": x, "y": 16}).to_string()) else { panic!() };
+            assert!(c.contains(hex), "{c}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1645,6 +1734,6 @@ mod tests {
         assert!(err(r##"{"command": "set_tool", "tool": "crayon"}"##).contains("oils"));
         let mut s = Session::new(Document::new(64, 64, Color::WHITE));
         let e = s.execute(serde_json::from_str(r##"{"command": "new_painting", "width": 99999, "height": 10}"##).unwrap()).unwrap_err();
-        assert!(e.contains("8192"));
+        assert!(e.contains("16384"));
     }
 }

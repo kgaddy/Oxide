@@ -1032,7 +1032,7 @@ fn soft_ceiling(before: f32, after: f32) -> f32 {
     base + room * (1.0 - (-(after - base) / (MAX_RELIEF - KNEE)).exp())
 }
 
-fn read_rows<T: Copy>(buffer: &[T], width: usize, region: Region) -> Vec<T> {
+pub(crate) fn read_rows<T: Copy>(buffer: &[T], width: usize, region: Region) -> Vec<T> {
     let mut out = Vec::with_capacity(region.width() * region.height());
     for y in region.y0..region.y1 {
         let row = y * width;

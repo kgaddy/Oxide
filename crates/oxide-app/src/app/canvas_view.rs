@@ -13,6 +13,21 @@ pub(super) fn wrap_degrees(d: f32) -> f32 {
 }
 use crate::tools::Tool;
 
+/// Where the primary button went down, on the frame a drag starts. A drag only
+/// starts once the pointer has moved a few points (until then it could be a
+/// click), so by now the pointer may have left the handle that was pressed.
+pub(super) fn drag_started_at(ui: &egui::Ui, response: &egui::Response) -> Option<egui::Pos2> {
+    let pressed = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
+    pressed.filter(|_| response.drag_started_by(PointerButton::Primary))
+}
+
+/// The handle nearest to `screen`, if one is within `reach` screen points (on
+/// a small box several can be).
+pub(super) fn nearest_handle<T>(handles: impl IntoIterator<Item = (T, Vec2)>, screen: egui::Pos2, xf: &ViewXform, reach: f32) -> Option<T> {
+    let near = handles.into_iter().map(|(h, c)| (h, xf.to_screen(c).distance(screen))).filter(|(_, d)| *d <= reach);
+    near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(h, _)| h)
+}
+
 impl OxideApp {
     pub(super) fn canvas_view(&mut self, ui: &mut egui::Ui) {
         const MARGIN: f32 = 24.0;

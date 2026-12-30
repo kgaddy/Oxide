@@ -15,9 +15,9 @@ const PREVIEW: [usize; 2] = [110, 150];
 /// Width and body height of the dialog, in points.
 const DIALOG_SIZE: [f32; 2] = [980.0, 560.0];
 /// Canvases bigger than this (in pixels per side) aren't allowed.
-const MAX_SIDE: f64 = 16_384.0;
+pub(super) const MAX_SIDE: f64 = oxide_commands::session::MAX_SIDE as f64;
 /// Each layer stores dry + wet paint as 4 floats each: 32 bytes per pixel.
-const BYTES_PER_PIXEL_PER_LAYER: f64 = 32.0;
+pub(super) const BYTES_PER_PIXEL_PER_LAYER: f64 = 32.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum SizeTab {

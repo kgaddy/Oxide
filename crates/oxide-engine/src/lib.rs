@@ -41,5 +41,5 @@ pub use region::Region;
 pub use stroke::{Preview, Stroke, StrokePoint};
 pub use tip::DabTexture;
 pub use tips::{Tip, TipImage, image_tips, register_tip, unregister_tip};
-pub use transform::Transform;
+pub use transform::{Frame, Transform};
 pub use watercolor::WaterSettle;

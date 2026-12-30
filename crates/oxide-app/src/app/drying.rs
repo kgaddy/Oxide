@@ -12,10 +12,11 @@ const TICK: Duration = Duration::from_millis(100);
 
 impl OxideApp {
     /// Let wet paper dry by the time since the last frame. Paused while
-    /// painting or transforming (a stroke works on the paint as it was).
+    /// painting or transforming (a stroke works on the paint as it was), and
+    /// while a file dialog is open.
     pub(super) fn dry_over_time(&mut self, ctx: &egui::Context) {
         let drying = self.tool_states[Tool::Watercolor.index()].drying;
-        let busy = self.stroke.is_some() || self.transform.is_some() || ctx.input(|i| i.pointer.any_down());
+        let busy = self.stroke.is_some() || self.transform.is_some() || self.file_dialog.is_some() || ctx.input(|i| i.pointer.any_down());
         if drying <= 0.0 || busy || !self.document.has_water() {
             self.last_drying = None;
             return;

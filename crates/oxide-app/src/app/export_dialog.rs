@@ -1,8 +1,11 @@
 //! File → Export…: pick a format and its options, then where to save.
 
+use std::path::Path;
+
 use eframe::egui;
 use oxide_engine::Color;
 
+use super::file_dialogs::{Ask, FileJob};
 use super::{OxideApp, to_color32};
 use crate::export::{ExportFormat, export};
 use crate::settings::DialogFolder;
@@ -110,23 +113,24 @@ impl OxideApp {
         }
         if go {
             self.export_dialog.open = false;
-            self.export_to_file();
+            self.ask_export();
         } else if cancel {
             self.export_dialog.open = false;
         }
     }
 
-    /// Ask where to save, then write the file with the current export options.
-    fn export_to_file(&mut self) {
+    /// Ask where to save.
+    fn ask_export(&mut self) {
         let options = self.app_settings.export;
         let ext = options.format.extension();
-        let Some(path) =
-            self.dialog(DialogFolder::Exports).add_filter(options.format.label(), &[ext]).set_file_name(format!("{}.{ext}", self.file_stem())).save_file()
-        else {
-            return;
-        };
-        let path = path.with_extension(ext);
-        self.remember_folder(DialogFolder::Exports, &path);
+        let dialog = self.dialog(DialogFolder::Exports).add_filter(options.format.label(), &[ext]).set_file_name(format!("{}.{ext}", self.file_stem()));
+        self.ask_file(dialog, Ask::SaveFile, FileJob::Export);
+    }
+
+    /// Write the file with the current export options.
+    pub(super) fn export_to(&mut self, path: &Path) {
+        let options = self.app_settings.export;
+        let path = path.with_extension(options.format.extension());
         match export(&self.document, &path, &options) {
             Ok(()) => self.info(format!("Exported {}", path.display())),
             Err(e) => self.error(format!("Couldn't export {}: {e}", path.display())),

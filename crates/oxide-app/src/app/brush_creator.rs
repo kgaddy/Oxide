@@ -4,6 +4,7 @@
 use eframe::egui::{self, Vec2};
 
 use super::OxideApp;
+use super::file_dialogs::{Ask, FileJob};
 use crate::settings::DialogFolder;
 use crate::tools::BrushShape;
 use oxide_engine::Brush;
@@ -48,20 +49,14 @@ impl OxideApp {
     /// files (or, with `images`, pictures to use as tips), add their tips to
     /// the library, and switch to the first one. Brush files only by default,
     /// so a Downloads folder full of pictures doesn't bury them.
-    pub(super) fn import_tips(&mut self, ctx: &egui::Context, images: bool) {
+    pub(super) fn import_tips(&mut self, images: bool) {
         let dialog = self.dialog(DialogFolder::Tips);
         let dialog = if images {
             dialog.set_title("Choose pictures to use as brush tips").add_filter("Pictures", &["png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp"])
         } else {
             dialog.set_title("Choose brush files to import").add_filter("Brush files", &["abr", "brush", "brushset", "gbr", "gih"])
         };
-        let Some(paths) = dialog.pick_files() else {
-            return;
-        };
-        if let Some(first) = paths.first() {
-            self.remember_folder(DialogFolder::Tips, first);
-        }
-        self.import_tip_files(&paths, ctx);
+        self.ask_file(dialog, Ask::OpenFiles, FileJob::ImportTips);
     }
 
     /// Add the tips in these files to the library and use the first one.
@@ -297,10 +292,10 @@ impl OxideApp {
         }
 
         if import_tips {
-            self.import_tips(&ui.ctx().clone(), false);
+            self.import_tips(false);
         }
         if import_pictures {
-            self.import_tips(&ui.ctx().clone(), true);
+            self.import_tips(true);
         }
         if let Some(name) = remove_tip {
             match oxide_commands::tip_import::remove_tip(&name) {

@@ -11,7 +11,14 @@ impl Document {
     }
 
     /// Add a layer with existing contents (e.g. an imported image) above the active one.
-    pub fn insert_layer(&mut self, mut layer: Layer) {
+    pub fn insert_layer(&mut self, layer: Layer) {
+        let index = self.put_layer(layer);
+        self.record_alone(Edit::AddLayer { index });
+    }
+
+    /// Put a layer above the active one and make it active, without an undo
+    /// step. Returns its index.
+    pub(super) fn put_layer(&mut self, mut layer: Layer) -> usize {
         let index = self.active + 1;
         // A layer added inside a group joins it (like other paint apps).
         if layer.group.is_none() {
@@ -20,9 +27,7 @@ impl Document {
         self.layers.insert(index, layer);
         self.active = index;
         self.all_dirty = true;
-        self.history.seal();
-        self.history.record(Edit::AddLayer { index });
-        self.history.seal();
+        index
     }
 
     /// A new, empty, transparent layer of the right size (not yet added).

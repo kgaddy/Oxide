@@ -156,6 +156,8 @@ impl OxideApp {
                 entries: vec![
                     item_if(if self.crop.is_some() { "Apply Crop" } else { "Crop…" }, Crop, free),
                     item_if("Crop to Selection", CropToSelection, free && self.crop.is_none() && doc.selection().is_some()),
+                    Entry::Separator,
+                    item_if("Canvas Size…", CanvasSize, free && self.crop.is_none()),
                 ],
             },
             Menu {

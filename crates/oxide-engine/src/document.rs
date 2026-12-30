@@ -2,7 +2,7 @@
 //!
 //! This file has the core types, painting strokes, the paper and wet paint.
 //! The rest lives in `document/`: `layers` (layer operations, merge, locks),
-//! `select`, `clipboard`, `crop`, `masks`, `groups`, `transforming`, `undo`, and
+//! `select`, `clipboard`, `crop`, `canvas_size`, `masks`, `groups`, `transforming`, `undo`, and
 //! `composite` (what's shown: compositing, impasto lighting, pixel export).
 
 use std::sync::Arc;
@@ -14,9 +14,10 @@ use crate::canvas::{Buffers, MAX_RELIEF, over, premultiply, scale};
 use crate::history::{Edit, History, LayerFlagSet};
 use crate::paper::{Paper, PaperSettings};
 use crate::selection::{self, SelectMode, SelectShape};
-use crate::transform::{self, Transform};
+use crate::transform::{self, Frame, Transform};
 use crate::{Brush, Canvas, Color, Region};
 
+mod canvas_size;
 mod clipboard;
 mod composite;
 mod crop;

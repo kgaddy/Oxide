@@ -421,7 +421,9 @@ impl Recorder {
         }
     }
 
-    fn sync_paper(&mut self, doc: &Document) {
+    /// Write paper changes only (while a layer that isn't recorded yet is
+    /// being placed).
+    pub fn sync_paper(&mut self, doc: &Document) {
         let (was, now) = (self.paper, doc.surface().settings());
         let color = doc.paper();
         if was == now && to_hex(color) == to_hex(self.paper_color) {

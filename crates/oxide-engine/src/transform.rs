@@ -7,6 +7,36 @@ use rayon::prelude::*;
 
 use crate::region::Region;
 
+/// A box in canvas pixels that may reach past the canvas edges (an image
+/// bigger than the canvas, while it's being placed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub x0: i64,
+    pub y0: i64,
+    pub x1: i64,
+    pub y1: i64,
+}
+
+impl Frame {
+    pub fn width(&self) -> i64 {
+        self.x1 - self.x0
+    }
+
+    pub fn height(&self) -> i64 {
+        self.y1 - self.y0
+    }
+
+    pub(crate) fn shifted(self, (x, y): (i64, i64)) -> Frame {
+        Frame { x0: self.x0 + x, y0: self.y0 + y, x1: self.x1 + x, y1: self.y1 + y }
+    }
+}
+
+impl From<Region> for Frame {
+    fn from(r: Region) -> Frame {
+        Frame { x0: r.x0 as i64, y0: r.y0 as i64, x1: r.x1 as i64, y1: r.y1 as i64 }
+    }
+}
+
 /// Move, scale and rotate around a pivot (the center of the painted area).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
@@ -31,6 +61,11 @@ impl Transform {
         *self == Transform::default()
     }
 
+    /// Only moved: not scaled, flipped or rotated.
+    pub fn is_move(&self) -> bool {
+        self.sx == 1.0 && self.sy == 1.0 && self.rotation == 0.0
+    }
+
     /// Where the point `p` ends up.
     pub fn apply(&self, pivot: [f32; 2], p: [f32; 2]) -> [f32; 2] {
         let (x, y) = ((p[0] - pivot[0]) * self.sx, (p[1] - pivot[1]) * self.sy);
@@ -50,7 +85,8 @@ impl Transform {
     }
 
     /// The corners of `bounds` after the transform (top-left, top-right, bottom-right, bottom-left).
-    pub fn corners(&self, bounds: Region) -> [[f32; 2]; 4] {
+    pub fn corners(&self, bounds: impl Into<Frame>) -> [[f32; 2]; 4] {
+        let bounds = bounds.into();
         let pivot = center(bounds);
         let (x0, y0, x1, y1) = (bounds.x0 as f32, bounds.y0 as f32, bounds.x1 as f32, bounds.y1 as f32);
         [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|c| self.apply(pivot, c))
@@ -58,7 +94,8 @@ impl Transform {
 
     /// Scale `bounds` to fit inside (or, with `fill`, cover) a `width`×`height`
     /// canvas, centered. Keeps the rotation and any flips.
-    pub fn fitted(&self, bounds: Region, width: usize, height: usize, fill: bool) -> Transform {
+    pub fn fitted(&self, bounds: impl Into<Frame>, width: usize, height: usize, fill: bool) -> Transform {
+        let bounds = bounds.into();
         let (w, h) = (bounds.width() as f32, bounds.height() as f32);
         let (sin, cos) = self.rotation.to_radians().sin_cos();
         // Size of the rotated box at scale 1.
@@ -76,8 +113,9 @@ impl Transform {
     }
 }
 
-/// The middle of a region.
-pub fn center(r: Region) -> [f32; 2] {
+/// The middle of a box.
+pub fn center(r: impl Into<Frame>) -> [f32; 2] {
+    let r = r.into();
     [(r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0]
 }
 
@@ -104,85 +142,110 @@ fn bounds_where<T>(data: &[T], width: usize, has: impl Fn(&T) -> bool) -> Option
     (x0 != usize::MAX).then(|| Region::new(x0, y0, x1, y1))
 }
 
-/// Draw the `bounds` part of `src` through `t` into a new buffer of the same size.
-pub fn resample(src: &[[f32; 4]], width: usize, height: usize, bounds: Region, t: &Transform) -> Vec<[f32; 4]> {
-    let mut out = vec![[0.0f32; 4]; width * height];
-    if t.sx == 1.0 && t.sy == 1.0 && t.rotation == 0.0 {
+/// Something [`resample`] can average: a color, or one number per pixel
+/// (paint thickness, water, a selection).
+pub trait Sample: Copy + Default + Send + Sync {
+    /// `self + (to - self) * t`
+    fn mix(self, to: Self, t: f32) -> Self;
+    /// `self + v * weight`
+    fn plus(self, v: Self, weight: f32) -> Self;
+}
+
+impl Sample for f32 {
+    fn mix(self, to: f32, t: f32) -> f32 {
+        self + (to - self) * t
+    }
+    fn plus(self, v: f32, weight: f32) -> f32 {
+        self + v * weight
+    }
+}
+
+impl Sample for [f32; 4] {
+    fn mix(self, to: Self, t: f32) -> Self {
+        std::array::from_fn(|i| self[i].mix(to[i], t))
+    }
+    fn plus(self, v: Self, weight: f32) -> Self {
+        std::array::from_fn(|i| self[i].plus(v[i], weight))
+    }
+}
+
+/// The part of a `width`×`height` canvas that `bounds` can put paint on after
+/// `t` (empty if it's all off the canvas).
+pub fn covered(bounds: Region, t: &Transform, width: usize, height: usize) -> Region {
+    let clip = |v: f32, max: usize| (v.max(0.0) as usize).min(max);
+    let (x0, y0, x1, y1) = if t.is_move() {
+        let (ox, oy) = (t.dx.round(), t.dy.round());
+        (bounds.x0 as f32 + ox, bounds.y0 as f32 + oy, bounds.x1 as f32 + ox, bounds.y1 as f32 + oy)
+    } else {
+        let corners = t.corners(bounds);
+        let min = |i: usize| corners.iter().map(|c| c[i]).fold(f32::MAX, f32::min);
+        let max = |i: usize| corners.iter().map(|c| c[i]).fold(f32::MIN, f32::max);
+        (min(0).floor(), min(1).floor(), max(0).ceil() + 1.0, max(1).ceil() + 1.0)
+    };
+    let r = Region::new(clip(x0, width), clip(y0, height), clip(x1, width), clip(y1, height));
+    if r.is_empty() { Region::new(0, 0, 0, 0) } else { r }
+}
+
+/// Draw the `bounds` part of the `width`-wide canvas `src` through `t`, and
+/// return just the `out` part of the result (region-sized).
+pub fn resample<T: Sample>(src: &[T], width: usize, bounds: Region, t: &Transform, out: Region) -> Vec<T> {
+    let (w, h) = (out.width(), out.height());
+    let mut pixels = vec![T::default(); w * h];
+    // Only the pixels the transformed box covers can get paint.
+    let hit = covered(bounds, t, out.x1, out.y1);
+    let hit = Region::new(hit.x0.max(out.x0), hit.y0.max(out.y0), hit.x1, hit.y1);
+    if hit.is_empty() {
+        return pixels;
+    }
+    let rows = pixels.par_chunks_mut(w).enumerate().skip(hit.y0 - out.y0).take(hit.height());
+    let columns = hit.x0 - out.x0..hit.x1 - out.x0;
+    if t.is_move() {
         // Just a move: shift by whole pixels (fast, and stays crisp).
         let (ox, oy) = (t.dx.round() as i64, t.dy.round() as i64);
-        let (x0, x1) = ((bounds.x0 as i64 + ox).max(0), (bounds.x1 as i64 + ox).min(width as i64));
-        if x0 < x1 {
-            out.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
-                let sy = y as i64 - oy;
-                if sy >= bounds.y0 as i64 && sy < bounds.y1 as i64 {
-                    let from = sy as usize * width;
-                    row[x0 as usize..x1 as usize].copy_from_slice(&src[from + (x0 - ox) as usize..from + (x1 - ox) as usize]);
-                }
-            });
-        }
-        return out;
+        rows.for_each(|(row, px)| {
+            let from = ((out.y0 + row) as i64 - oy) as usize * width + (hit.x0 as i64 - ox) as usize;
+            px[columns.clone()].copy_from_slice(&src[from..from + hit.width()]);
+        });
+        return pixels;
     }
     let pivot = center(bounds);
-    // Only the pixels the transformed box covers can get paint.
-    let corners = t.corners(bounds);
-    let min = |i: usize| corners.iter().map(|c| c[i]).fold(f32::MAX, f32::min);
-    let max = |i: usize| corners.iter().map(|c| c[i]).fold(f32::MIN, f32::max);
-    let x0 = (min(0).floor().max(0.0) as usize).min(width);
-    let x1 = (max(0).ceil().max(0.0) as usize + 1).min(width);
-    let y0 = (min(1).floor().max(0.0) as usize).min(height);
-    let y1 = (max(1).ceil().max(0.0) as usize + 1).min(height);
     // Shrinking: average several samples per pixel so fine detail doesn't sparkle.
     let shrink = t.sx.abs().min(t.sy.abs()).max(1e-3);
     let n = (1.0 / shrink).ceil().clamp(1.0, 4.0) as usize;
     let weight = 1.0 / (n * n) as f32;
-    let sample = |x: f32, y: f32| bilinear(src, width, height, bounds, x - 0.5, y - 0.5);
-
-    out.par_chunks_mut(width).enumerate().skip(y0).take(y1.saturating_sub(y0)).for_each(|(y, row)| {
-        for (x, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
-            let mut acc = [0.0f32; 4];
+    rows.for_each(|(row, px)| {
+        for column in columns.clone() {
+            let (x, y) = ((out.x0 + column) as f32, (out.y0 + row) as f32);
+            let mut acc = T::default();
             for sy in 0..n {
                 for sx in 0..n {
-                    let p = [x as f32 + (sx as f32 + 0.5) / n as f32, y as f32 + (sy as f32 + 0.5) / n as f32];
+                    let p = [x + (sx as f32 + 0.5) / n as f32, y + (sy as f32 + 0.5) / n as f32];
                     if let Some(s) = t.invert(pivot, p) {
-                        let c = sample(s[0], s[1]);
-                        for i in 0..4 {
-                            acc[i] += c[i] * weight;
-                        }
+                        acc = acc.plus(bilinear(src, width, bounds, s[0] - 0.5, s[1] - 0.5), weight);
                     }
                 }
             }
-            *px = acc;
+            px[column] = acc;
         }
     });
-    out
+    pixels
 }
 
-/// [`resample`] for a one-number-per-pixel map (paint thickness).
-pub fn resample_scalar(src: &[f32], width: usize, height: usize, bounds: Region, t: &Transform) -> Vec<f32> {
-    let wide: Vec<[f32; 4]> = src.iter().map(|&v| [v, 0.0, 0.0, 0.0]).collect();
-    resample(&wide, width, height, bounds, t).into_iter().map(|p| p[0]).collect()
-}
-
-/// Bilinear sample at pixel coordinates (pixel centers at integers); outside `bounds` is transparent.
-fn bilinear(src: &[[f32; 4]], width: usize, height: usize, bounds: Region, x: f32, y: f32) -> [f32; 4] {
+/// Bilinear sample at pixel coordinates (pixel centers at integers); outside `bounds` is empty.
+fn bilinear<T: Sample>(src: &[T], width: usize, bounds: Region, x: f32, y: f32) -> T {
     let (fx, fy) = (x.floor(), y.floor());
     let (tx, ty) = (x - fx, y - fy);
-    let get = |px: i64, py: i64| -> [f32; 4] {
-        if px < bounds.x0 as i64 || py < bounds.y0 as i64 || px >= (bounds.x1.min(width)) as i64 || py >= (bounds.y1.min(height)) as i64 {
-            [0.0; 4]
+    let get = |px: i64, py: i64| -> T {
+        if px < bounds.x0 as i64 || py < bounds.y0 as i64 || px >= bounds.x1 as i64 || py >= bounds.y1 as i64 {
+            T::default()
         } else {
             src[py as usize * width + px as usize]
         }
     };
     let (ix, iy) = (fx as i64, fy as i64);
-    let (a, b, c, d) = (get(ix, iy), get(ix + 1, iy), get(ix, iy + 1), get(ix + 1, iy + 1));
-    let mut out = [0.0f32; 4];
-    for i in 0..4 {
-        let top = a[i] + (b[i] - a[i]) * tx;
-        let bottom = c[i] + (d[i] - c[i]) * tx;
-        out[i] = top + (bottom - top) * ty;
-    }
-    out
+    let top = get(ix, iy).mix(get(ix + 1, iy), tx);
+    let bottom = get(ix, iy + 1).mix(get(ix + 1, iy + 1), tx);
+    top.mix(bottom, ty)
 }
 
 #[cfg(test)]
@@ -218,14 +281,15 @@ mod tests {
             }
         }
         let bounds = content_bounds(&px, w).unwrap();
-        let moved = resample(&px, w, h, bounds, &Transform { dx: 10.0, ..Transform::default() });
+        let full = Region::new(0, 0, w, h);
+        let moved = resample(&px, w, bounds, &Transform { dx: 10.0, ..Transform::default() }, full);
         assert_eq!(moved[3 * w + 13], [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(moved[3 * w + 3][3], 0.0, "the old spot is empty");
-        let off_edge = resample(&px, w, h, bounds, &Transform { dx: -4.4, dy: 17.0, ..Transform::default() });
+        let off_edge = resample(&px, w, bounds, &Transform { dx: -4.4, dy: 17.0, ..Transform::default() }, full);
         assert_eq!(off_edge[19 * w + 1], [1.0, 0.0, 0.0, 1.0], "moves snap to whole pixels and clip at the edges");
         assert_eq!(off_edge.iter().filter(|p| p[3] > 0.0).count(), 2);
 
-        let doubled = resample(&px, w, h, bounds, &Transform { sx: 2.0, sy: 2.0, ..Transform::default() });
+        let doubled = resample(&px, w, bounds, &Transform { sx: 2.0, sy: 2.0, ..Transform::default() }, full);
         let painted = doubled.iter().filter(|p| p[3] > 0.99).count();
         assert!((36..=64).contains(&painted), "about 8×8 solid pixels, got {painted}");
 

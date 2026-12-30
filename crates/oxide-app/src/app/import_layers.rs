@@ -8,6 +8,7 @@ use eframe::egui;
 use oxide_engine::Document;
 
 use super::OxideApp;
+use super::file_dialogs::{Ask, FileJob};
 use crate::settings::DialogFolder;
 
 /// The painting being imported from, while its layers are being chosen.
@@ -32,11 +33,8 @@ impl ImportLayersDialog {
 impl OxideApp {
     /// Ask for the painting, then show its layers to choose from.
     pub(super) fn import_layers(&mut self) {
-        let Some(path) = self.dialog(DialogFolder::Paintings).add_filter("Paintings", &["oxide", "reb"]).pick_file() else {
-            return;
-        };
-        self.remember_folder(DialogFolder::Paintings, &path);
-        self.import_layers_from(&path);
+        let dialog = self.dialog(DialogFolder::Paintings).add_filter("Paintings", &["oxide", "reb"]);
+        self.ask_file(dialog, Ask::OpenFile, FileJob::ImportLayers);
     }
 
     /// Read `path` and show its layers (a one-layer painting is imported at once).

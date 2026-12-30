@@ -181,7 +181,7 @@ Replace `<path-to-repo>` with the absolute path of your clone. Then start a **ne
 { "mcpServers": { "oxide": { "command": "<path-to-repo>/target/release/oxide-mcp" } } }
 ```
 
-The server is local only (stdio, no network). Every change is one undo step, and canvases are limited to 8192 px per side.
+The server is local only (stdio, no network). Every change is one undo step, and agents can make canvases of up to 8192 px per side.
 
 ### Scripting with JSON commands
 

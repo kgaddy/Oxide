@@ -24,14 +24,7 @@ impl Document {
             })
             .collect();
         let selection = self.selection.as_ref().map(|s| read_mask(s, self.width, r)).filter(|s| s.iter().any(|&v| v > 0.0)).map(Arc::new);
-        let edit = Edit::Resize {
-            width: std::mem::replace(&mut self.width, r.width()),
-            height: std::mem::replace(&mut self.height, r.height()),
-            layers: std::mem::replace(&mut self.layers, layers),
-            selection: std::mem::replace(&mut self.selection, selection),
-        };
-        self.after_resize();
-        self.record_alone(edit);
+        self.replace_all(r.width(), r.height(), layers, selection, "Crop");
         true
     }
 
@@ -41,6 +34,19 @@ impl Document {
             Some(r) => self.crop(r),
             None => false,
         }
+    }
+
+    /// Swap in a new size with its layers and selection, as one undo step.
+    pub(super) fn replace_all(&mut self, width: usize, height: usize, layers: Vec<Layer>, selection: Option<Arc<Vec<f32>>>, label: &'static str) {
+        let edit = Edit::Resize {
+            width: std::mem::replace(&mut self.width, width),
+            height: std::mem::replace(&mut self.height, height),
+            layers: std::mem::replace(&mut self.layers, layers),
+            selection: std::mem::replace(&mut self.selection, selection),
+            label,
+        };
+        self.after_resize();
+        self.record_alone(edit);
     }
 
     /// After the size changed: nothing in progress refers to the old size.

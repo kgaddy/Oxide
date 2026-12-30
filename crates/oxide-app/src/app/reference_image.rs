@@ -12,6 +12,7 @@ use eframe::egui::{self, Color32, CursorIcon, Rect, Sense, Vec2};
 use oxide_engine::Color;
 
 use super::OxideApp;
+use super::file_dialogs::{Ask, FileJob};
 use crate::settings::DialogFolder;
 use crate::tools::Tool;
 
@@ -93,11 +94,12 @@ impl ReferenceImage {
 impl OxideApp {
     /// File → Open Reference Image…: pick a photo for this painting and show it.
     pub(super) fn open_reference_image(&mut self) {
-        let Some(path) = self.dialog(DialogFolder::Images).add_filter("Images", &["png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp"]).pick_file() else {
-            return;
-        };
-        self.remember_folder(DialogFolder::Images, &path);
-        let bytes = match std::fs::read(&path) {
+        let dialog = self.dialog(DialogFolder::Images).add_filter("Images", &["png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp"]);
+        self.ask_file(dialog, Ask::OpenFile, FileJob::ReferenceImage);
+    }
+
+    pub(super) fn load_reference_image(&mut self, path: &std::path::Path) {
+        let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) => return self.error(format!("Couldn't open {}: {e}", path.display())),
         };

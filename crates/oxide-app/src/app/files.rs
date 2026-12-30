@@ -10,6 +10,8 @@ use eframe::egui;
 use oxide_engine::{Color, Document, PaperSettings};
 
 use super::OxideApp;
+use super::file_dialogs::{Ask, FileJob};
+use super::transform::Placing;
 use crate::settings::DialogFolder;
 
 const OXIDE_FILTER: (&str, &[&str]) = ("Oxide painting", &["oxide"]);
@@ -101,7 +103,7 @@ impl OxideApp {
         }
     }
 
-    fn perform(&mut self, action: PendingAction, ctx: &egui::Context) {
+    pub(super) fn perform(&mut self, action: PendingAction, ctx: &egui::Context) {
         match action {
             PendingAction::New(spec) => {
                 self.replace_document(spec.create(), None);
@@ -141,13 +143,10 @@ impl OxideApp {
 
     fn open_dialog(&mut self) {
         let dialog = self.dialog(DialogFolder::Paintings).add_filter(OPEN_FILTER.0, OPEN_FILTER.1);
-        if let Some(path) = dialog.pick_file() {
-            self.remember_folder(DialogFolder::Paintings, &path);
-            self.open_path(path);
-        }
+        self.ask_file(dialog, Ask::OpenFile, FileJob::OpenPainting);
     }
 
-    fn open_path(&mut self, path: PathBuf) {
+    pub(super) fn open_path(&mut self, path: PathBuf) {
         if oxide_commands::reb::is_reb(&path) {
             return self.import_reb(&path);
         }
@@ -176,35 +175,31 @@ impl OxideApp {
     }
 
     /// Save to the current file, or ask where if it's never been saved.
-    /// Returns true if the painting was saved.
-    pub(super) fn save(&mut self) -> bool {
-        match self.file_path.clone() {
-            Some(path) => self.save_to(&path),
-            None => self.save_as(),
+    /// `then` is done once the painting is saved, and only if it was.
+    pub(super) fn save(&mut self, then: Option<PendingAction>, ctx: &egui::Context) {
+        let Some(path) = self.file_path.clone() else { return self.save_as(then) };
+        if self.save_to(&path)
+            && let Some(action) = then
+        {
+            self.perform(action, ctx);
         }
     }
 
-    pub(super) fn save_as(&mut self) -> bool {
-        let Some(path) =
-            self.dialog(DialogFolder::Paintings).add_filter(OXIDE_FILTER.0, OXIDE_FILTER.1).set_file_name(format!("{}.oxide", self.file_stem())).save_file()
-        else {
-            return false;
-        };
-        self.remember_folder(DialogFolder::Paintings, &path);
-        self.save_to(&path.with_extension("oxide"))
+    /// Ask where to save (`then`: see [`OxideApp::save`]).
+    pub(super) fn save_as(&mut self, then: Option<PendingAction>) {
+        let dialog = self.dialog(DialogFolder::Paintings).add_filter(OXIDE_FILTER.0, OXIDE_FILTER.1).set_file_name(format!("{}.oxide", self.file_stem()));
+        self.ask_file(dialog, Ask::SaveFile, FileJob::SavePainting { then });
     }
 
     /// "Iterative save": painting_001.oxide, painting_002.oxide, ...
     /// keeps every version and switches to the new file.
-    pub(super) fn save_iteration(&mut self) -> bool {
-        let Some(current) = self.file_path.clone() else {
-            return self.save_as();
-        };
-        let path = next_iteration_path(&current);
-        self.save_to(&path)
+    pub(super) fn save_iteration(&mut self) {
+        let Some(current) = self.file_path.clone() else { return self.save_as(None) };
+        self.save_to(&next_iteration_path(&current));
     }
 
-    fn save_to(&mut self, path: &Path) -> bool {
+    /// Returns true if the painting was saved.
+    pub(super) fn save_to(&mut self, path: &Path) -> bool {
         let result = File::create(path).map_err(|e| e.to_string()).and_then(|f| self.document.save(BufWriter::new(f)).map_err(|e| e.to_string()));
         match result {
             Ok(()) => {
@@ -226,8 +221,8 @@ impl OxideApp {
     }
 
     /// A file dialog that starts in the remembered folder for its kind.
-    pub(super) fn dialog(&self, kind: DialogFolder) -> rfd::FileDialog {
-        let dialog = rfd::FileDialog::new();
+    pub(super) fn dialog(&self, kind: DialogFolder) -> rfd::AsyncFileDialog {
+        let dialog = rfd::AsyncFileDialog::new();
         match self.app_settings.folder(kind) {
             Some(dir) => dialog.set_directory(dir),
             None => dialog,
@@ -244,44 +239,33 @@ impl OxideApp {
         self.file_path.as_ref().and_then(|p| p.file_stem()).map_or("Untitled".into(), |s| s.to_string_lossy().into_owned())
     }
 
-    /// Put a PNG/JPEG on a new layer at its own size, centered, then go
-    /// straight into Transform to size and place it.
+    /// Pick an image, put it on a new layer (all of it: shrunk to fit if it's
+    /// bigger than the canvas) and go into Transform to size and place it.
     pub(super) fn import_image(&mut self) {
-        let Some(path) = self.dialog(DialogFolder::Images).add_filter("Images", &["png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp"]).pick_file() else {
-            return;
-        };
-        self.remember_folder(DialogFolder::Images, &path);
-        self.import_image_file(&path);
+        let dialog = self.dialog(DialogFolder::Images).add_filter("Images", &["png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp"]);
+        self.ask_file(dialog, Ask::OpenFile, FileJob::ImportImage);
     }
 
     /// Put an image file on a new layer and go into Transform.
     pub(super) fn import_image_file(&mut self, path: &std::path::Path) {
-        let (w, h) = (self.document.width(), self.document.height());
-        let pixels = match oxide_commands::import::image_layer_pixels(path, w, h, false) {
-            Ok(pixels) => pixels,
+        // (Several images dropped at once: the one before stays where it is.)
+        self.apply_transform();
+        let img = match oxide_commands::import::load_image(path) {
+            Ok(img) => img,
             Err(e) => return self.error(e),
         };
         let name = path.file_stem().map_or("Image".into(), |s| s.to_string_lossy().into_owned());
-        let mut layer = self.document.new_layer(&name);
-        layer.canvas.set_pixels(pixels, None);
-        self.document.insert_layer(layer);
-        self.record(oxide_commands::Command::ImportImage(oxide_commands::command::ImportImageArgs {
-            path: path.display().to_string(),
-            reference: None,
-            name: Some(name),
-        }));
-        self.start_transform();
-        self.info(format!("Imported {}. Drag the handles to size and place it, then press Enter.", path.display()));
+        match self.document.begin_import_image(&name, img.width() as usize, img.height() as usize, &img) {
+            Ok(frame) => self.start_placing(frame, Placing::Image { path: path.to_path_buf(), name }),
+            Err(e) => self.error(format!("Couldn't import {}: {e}", path.display())),
+        }
     }
 
     /// File → Import Script as Layer: paint an oxide-run script (.jsonl)
     /// off to the side and add what it painted as a new layer.
     pub(super) fn import_script(&mut self) {
-        let Some(path) = self.dialog(DialogFolder::Recordings).add_filter("oxide-run script", &["jsonl"]).pick_file() else {
-            return;
-        };
-        self.remember_folder(DialogFolder::Recordings, &path);
-        self.import_script_file(&path);
+        let dialog = self.dialog(DialogFolder::Recordings).add_filter("oxide-run script", &["jsonl"]);
+        self.ask_file(dialog, Ask::OpenFile, FileJob::ImportScript);
     }
 
     /// Paint the script at `path` onto a new layer above the current one.
@@ -319,6 +303,8 @@ impl OxideApp {
     /// images and oxide-run scripts (.jsonl) become layers, brush files add
     /// tips.
     pub(super) fn open_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        // Like menu commands: finish what's being placed first.
+        self.apply_transform();
         let ext = |p: &PathBuf| p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let mut tips = Vec::new();
         let mut painting = None;
@@ -375,9 +361,7 @@ impl OxideApp {
         match choice {
             Some(true) => {
                 self.pending = None;
-                if self.save() {
-                    self.perform(action, ctx);
-                }
+                self.save(Some(action), ctx);
             }
             Some(false) => {
                 self.pending = None;
@@ -389,9 +373,17 @@ impl OxideApp {
 
     /// Intercept the window's close button so unsaved work isn't lost.
     pub(super) fn handle_close_request(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.is_modified() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending = Some(PendingAction::Quit);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if self.file_dialog.is_some() {
+                // Answer the open dialog first.
+                return ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            // Paint still being placed counts as a change, like with ⌘Q.
+            self.apply_transform();
+            if self.is_modified() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.pending = Some(PendingAction::Quit);
+            }
         }
     }
 }
