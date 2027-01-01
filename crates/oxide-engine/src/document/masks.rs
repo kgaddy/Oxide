@@ -48,19 +48,16 @@ impl Document {
         let i = self.active;
         let Some(mask) = self.layers[i].mask.take() else { return };
         let canvas = &mut self.layers[i].canvas;
-        let mut b = canvas.buffers();
+        let old = canvas.paint().clone();
         if mask.enabled {
-            for (n, &m) in mask.data.iter().enumerate() {
-                b.dry[n] = scale(b.dry[n], m);
-                b.wet[n] = scale(b.wet[n], m);
-                b.relief[n] *= m;
-                b.wet_relief[n] *= m;
-            }
+            let width = self.width;
+            let masked = old.scaled(|x, y| mask.data[y * width + x]);
+            canvas.replace_paint(LayerPaint { water: old.water.clone(), ..masked });
         }
-        canvas.swap_buffers(&mut b);
+        let change = canvas.change_since(&old);
         self.all_dirty = true;
         self.record_batch(
-            vec![Edit::Wetness { layers: vec![(i, b)], label: "Apply mask" }, Edit::LayerMask { layer: i, other: Some(mask), label: "Apply mask" }],
+            vec![Edit::Wetness { layers: vec![(i, change)], label: "Apply mask" }, Edit::LayerMask { layer: i, other: Some(mask), label: "Apply mask" }],
             "Apply mask",
         );
     }

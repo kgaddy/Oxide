@@ -51,7 +51,7 @@ impl Document {
 
     /// After the size changed: nothing in progress refers to the old size.
     pub(super) fn after_resize(&mut self) {
-        self.stroke_snapshot = None;
+        self.stroke_layer = None;
         self.mask_stroke = None;
         self.all_dirty = true;
         self.selection_version += 1;

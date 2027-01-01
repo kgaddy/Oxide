@@ -1669,3 +1669,113 @@ fn importing_an_image_leaves_the_selection_alone() {
     assert_eq!(doc.selection_bounds(), Some(Region::new(0, 0, 5, 5)));
     assert_eq!(doc.layers()[1].canvas.pixel(19, 10), Some(Color::rgb(0.0, 0.0, 1.0)), "all of it lands, not just the selected part");
 }
+
+#[test]
+fn a_long_thin_stroke_keeps_only_what_it_touched_for_undo() {
+    let mut doc = Document::new(1000, 1000, Color::WHITE);
+    let brush = Brush { color: Color::BLACK, radius: 4.0, ..Brush::default() };
+    let blank = doc.composite_rgba8(doc.bounds());
+    doc.begin_stroke();
+    let mut stroke = Stroke::begin(doc.active_canvas(), &brush, DabMode::Paint, 10.0, 10.0);
+    stroke.line_to(doc.active_canvas(), &brush, 990.0, 990.0);
+    stroke.finish(doc.active_canvas(), &brush);
+    doc.end_stroke();
+    let painted = doc.composite_rgba8(doc.bounds());
+    doc.undo();
+    assert_eq!(doc.composite_rgba8(doc.bounds()), blank);
+    assert_eq!(doc.layers()[0].canvas.bytes(), 0, "an empty layer takes no memory");
+    // (What's undone holds the line; undoing it again would only need the blank tiles.)
+    let Some(Edit::Tiles { change, .. }) = doc.history.pop_redo().map(|(_, e)| e) else { panic!("a stroke step") };
+    let (bytes, layer) = (change.bytes(), 1000 * 1000 * Buffers::BYTES_PER_PIXEL);
+    assert!(bytes > 0 && bytes < layer / 10, "{bytes} bytes for a diagonal line on a {layer} byte layer");
+    doc.flip(Edit::Tiles { layer: 0, change });
+    assert_eq!(doc.composite_rgba8(doc.bounds()), painted);
+}
+
+#[test]
+fn a_smaller_undo_limit_drops_the_oldest_steps() {
+    let mut doc = Document::new(64, 64, Color::WHITE);
+    let start = doc.state_id();
+    for _ in 0..5 {
+        paint_dot(&mut doc, 32.0, 32.0, RED);
+    }
+    // Each step keeps the paint the next dot changed.
+    let step = doc.layers()[0].canvas.bytes();
+    // Undone steps count too.
+    doc.undo();
+    doc.undo();
+    doc.set_undo_limit(3 * step);
+    let mut undone = 0;
+    while doc.undo_description().is_some() {
+        doc.undo();
+        undone += 1;
+    }
+    assert_eq!(undone, 1);
+    assert_ne!(doc.state_id(), start, "the first strokes are still there, so it isn't the blank painting");
+    let mut redone = 0;
+    while doc.redo_description().is_some() {
+        doc.redo();
+        redone += 1;
+    }
+    assert_eq!(redone, 3);
+    // Even with no room at all, the last step can be undone.
+    doc.set_undo_limit(0);
+    assert!(doc.undo_description().is_some());
+}
+
+#[test]
+fn layers_take_memory_only_where_theres_paint() {
+    let mut doc = Document::new(640, 640, Color::WHITE);
+    let used = |doc: &Document| doc.layers().iter().map(|l| l.canvas.bytes()).sum::<usize>();
+    let full = 640 * 640 * Buffers::BYTES_PER_PIXEL;
+    doc.add_layer();
+    assert_eq!(used(&doc), 0);
+    paint_dot(&mut doc, 32.0, 32.0, RED);
+    let dot = used(&doc);
+    assert!(dot > 0 && dot <= full / 100, "one tile at most");
+    // Moved elsewhere, saved and opened again, or cleared: still only what's there.
+    doc.transform_layer(Transform { dx: 192.0, dy: 128.0, ..Transform::default() }, None).unwrap();
+    assert_eq!(used(&doc), dot);
+    let mut file = std::io::Cursor::new(Vec::new());
+    doc.save(&mut file).unwrap();
+    let opened = Document::load(file).unwrap();
+    assert_eq!(used(&opened), dot);
+    assert_eq!(opened.composite_rgba8(opened.bounds()), doc.composite_rgba8(doc.bounds()));
+    doc.clear_active_layer();
+    assert_eq!(used(&doc), 0);
+    doc.undo();
+    assert_eq!(used(&doc), dot);
+}
+
+#[test]
+fn undo_after_watercolor_dried_leaves_no_paint_behind() {
+    let mut doc = Document::new(200, 200, Color::WHITE);
+    let blank = doc.composite_rgba8(doc.bounds());
+    let brush = Brush { color: RED, radius: 20.0, water: 1.0, ..Brush::default() };
+    doc.begin_stroke();
+    let style = crate::DabStyle {
+        color: RED,
+        opacity: 1.0,
+        mode: DabMode::Paint,
+        wetness: crate::Wetness::Wet,
+        texture: None,
+        reach: 1.0,
+        pigment: None,
+        relief: None,
+        bands: None,
+        flow: None,
+    };
+    doc.active_canvas().dab_with(100.0, 100.0, &brush, &style);
+    doc.end_stroke();
+    let wet = doc.composite_rgba8(doc.bounds());
+    assert!(doc.layers()[0].canvas.has_wet_paint() && doc.layers()[0].canvas.has_water());
+    // Drying moves the paint from the wet to the dry data, outside the history.
+    doc.active_canvas().evaporate(2.0);
+    assert!(!doc.layers()[0].canvas.has_wet_paint());
+    assert_eq!(doc.composite_rgba8(doc.bounds()), wet);
+    doc.undo();
+    assert_eq!(doc.composite_rgba8(doc.bounds()), blank);
+    assert_eq!(doc.layers()[0].canvas.bytes(), 0);
+    doc.redo();
+    assert_eq!(doc.composite_rgba8(doc.bounds()), wet);
+}

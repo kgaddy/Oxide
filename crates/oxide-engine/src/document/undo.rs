@@ -22,6 +22,12 @@ impl Document {
         self.history.seal();
     }
 
+    /// Use at most this much memory for undo and redo (1 GiB unless set).
+    /// The oldest steps go first; the last step can always be undone.
+    pub fn set_undo_limit(&mut self, bytes: usize) {
+        self.history.set_limit(bytes);
+    }
+
     pub fn undo(&mut self) {
         // Undo while transforming = cancel the transform.
         if self.cancel_transform() {
@@ -62,16 +68,16 @@ impl Document {
     pub(super) fn flip(&mut self, edit: Edit) -> Edit {
         self.all_dirty = true;
         match edit {
-            Edit::Pixels { layer, region, before, after } => {
+            Edit::Tiles { layer, mut change } => {
                 let canvas = &mut self.layers[layer].canvas;
-                canvas.write_region(region, &before);
+                canvas.swap_change(&mut change);
                 canvas.take_changed();
                 self.active = layer;
-                Edit::Pixels { layer, region, before: after, after: before }
+                Edit::Tiles { layer, change }
             }
             Edit::Wetness { mut layers, label } => {
-                for (i, buffers) in &mut layers {
-                    self.layers[*i].canvas.swap_buffers(buffers);
+                for (i, change) in &mut layers {
+                    self.layers[*i].canvas.swap_change(change);
                 }
                 Edit::Wetness { layers, label }
             }
@@ -79,12 +85,12 @@ impl Document {
                 let layer = self.layers.remove(index);
                 // Can briefly be empty mid-batch (undoing Merge Visible).
                 self.active = index.saturating_sub(1).min(self.layers.len().saturating_sub(1));
-                Edit::RemoveLayer { index, layer }
+                Edit::RemoveLayer { index, layer: Box::new(layer) }
             }
             Edit::RemoveLayer { index, mut layer } => {
                 // The paper may have changed while this layer was deleted.
                 layer.canvas.set_surface(self.surface.clone());
-                self.layers.insert(index, layer);
+                self.layers.insert(index, *layer);
                 self.active = index;
                 Edit::AddLayer { index }
             }

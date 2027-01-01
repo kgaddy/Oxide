@@ -2,15 +2,16 @@
 //! selected part, or paint being pasted onto it).
 
 use super::*;
-use crate::canvas::read_rows;
 
 /// The layer being transformed, as it was before (see `begin_transform`).
 pub(super) struct TransformSource {
     layer: usize,
-    original: Buffers,
+    original: LayerPaint,
+    /// Without a selection: all of the layer's paint (what moves).
+    whole: Option<Buffers>,
     /// With a selection: the selected paint (what moves), the rest (what
     /// stays), and the selection (it moves with the paint).
-    lifted: Option<(Buffers, Buffers, Arc<Vec<f32>>)>,
+    lifted: Option<(Buffers, LayerPaint, Arc<Vec<f32>>)>,
     /// Pasting: the pasted paint (what moves, over all of `original`), and
     /// the undo step for the selection that pasting dropped.
     pasted: Option<(Buffers, Option<Edit>)>,
@@ -47,18 +48,23 @@ impl Document {
         if layer.locked {
             return None;
         }
-        let original = layer.canvas.buffers();
+        let original = layer.canvas.paint().clone();
         let has_wet = layer.canvas.has_wet_paint();
-        let has_relief = original.relief.iter().any(|&h| h > 0.0);
+        let has_relief = original.relief.any(|&h| h > 0.0);
         let has_water = layer.canvas.has_water();
         // With a selection, only the selected paint moves; the handles frame the selection.
-        let (lifted, bounds) = match (&self.selection, self.selection_bounds()) {
+        let (whole, lifted, bounds) = match (&self.selection, self.selection_bounds()) {
             (Some(sel), Some(bounds)) => {
-                let lifted = scaled_buffers(&original, |i| sel[i]);
-                let base = scaled_buffers(&original, |i| 1.0 - sel[i]);
-                (Some((lifted, base, sel.clone())), bounds)
+                let width = self.width;
+                let lifted = original.scaled(|x, y| sel[y * width + x]).read_region(self.bounds());
+                let base = original.scaled(|x, y| 1.0 - sel[y * width + x]);
+                (None, Some((lifted, base, sel.clone())), bounds)
             }
-            _ => (None, paint_bounds(&original, self.width)?),
+            _ => {
+                let whole = layer.canvas.buffers();
+                let bounds = paint_bounds(&whole, self.width)?;
+                (Some(whole), None, bounds)
+            }
         };
         // (A whole layer: everything on it goes, even water outside the box.)
         let shown = if lifted.is_some() { bounds } else { self.bounds() };
@@ -66,6 +72,7 @@ impl Document {
         self.transforming = Some(TransformSource {
             layer: self.active,
             original,
+            whole,
             lifted,
             pasted: None,
             paint_width: self.width,
@@ -114,7 +121,8 @@ impl Document {
         let deselect = if new_layer { None } else { self.replace_selection(None) };
         self.transforming = Some(TransformSource {
             layer: self.active,
-            original: self.layers[self.active].canvas.buffers(),
+            original: self.layers[self.active].canvas.paint().clone(),
+            whole: None,
             lifted: None,
             has_wet: paint.wet.iter().any(|p| p[3] > 0.0),
             has_relief: paint.relief.iter().any(|&h| h > 0.0),
@@ -149,7 +157,7 @@ impl Document {
     /// only where the paint was and where it goes, so dragging a small piece
     /// is quick on a big canvas.
     fn show_transform(&mut self) {
-        let (width, all) = (self.width, self.bounds());
+        let all = self.bounds();
         let Some(src) = &mut self.transforming else { return };
         // From the paint's own buffers to the canvas.
         let (ox, oy) = src.offset;
@@ -164,13 +172,6 @@ impl Document {
             (false, false) => src.shown.union(goes),
         };
         src.shown = goes;
-        let part = |b: &Buffers| Buffers {
-            dry: read_rows(&b.dry, width, r),
-            wet: read_rows(&b.wet, width, r),
-            relief: read_rows(&b.relief, width, r),
-            wet_relief: read_rows(&b.wet_relief, width, r),
-            water: read_rows(&b.water, width, r),
-        };
         let n = r.width() * r.height();
         let moved = |o: &Buffers| {
             let scalar = |on: bool, v: &[f32]| if on { transform::resample(v, paint_width, src.bounds, t, r) } else { vec![0.0; n] };
@@ -182,13 +183,13 @@ impl Document {
                 water: scalar(src.has_water, &o.water),
             }
         };
-        let shown = match (&src.pasted, &src.lifted) {
-            (Some((paint, _)), _) => stacked(&moved(paint), &part(&src.original)),
+        let shown = match (&src.pasted, &src.lifted, &src.whole) {
+            (Some((paint, _)), ..) => stacked(&moved(paint), &src.original.read_region(r)),
             // Back where it started: the exact original.
-            (None, _) if t.is_identity() => part(&src.original),
+            _ if t.is_identity() => src.original.read_region(r),
             // The moved part goes on top of what stayed behind.
-            (None, Some((lifted, base, _))) => {
-                let (moved, base) = (moved(lifted), part(base));
+            (None, Some((lifted, base, _)), _) => {
+                let (moved, base) = (moved(lifted), base.read_region(r));
                 Buffers {
                     dry: moved.dry.iter().zip(&base.dry).map(|(m, b)| over(*m, *b)).collect(),
                     wet: moved.wet.iter().zip(&base.wet).map(|(m, b)| over(*m, *b)).collect(),
@@ -197,40 +198,23 @@ impl Document {
                     water: moved.water.iter().zip(&base.water).map(|(m, b)| m.max(*b)).collect(),
                 }
             }
-            (None, None) => moved(&src.original),
+            (None, None, Some(whole)) => moved(whole),
+            (None, None, None) => return, // (there's always one of the three)
         };
         self.layers[src.layer].canvas.write_region_preview(r, &shown);
     }
 
     /// Keep the transform as one undo step.
     pub fn apply_transform(&mut self) -> bool {
-        let Some(mut src) = self.transforming.take() else { return false };
+        let Some(src) = self.transforming.take() else { return false };
         if src.new_layer {
             self.record_alone(Edit::AddLayer { index: src.layer });
             self.history.relabel_last("Import image");
             return true;
         }
         if let Some((_, deselect)) = src.pasted {
-            let region = src.shown;
-            let paint = if region.is_empty() {
-                // Placed entirely off the canvas: no paint changed.
-                None
-            } else if region.width() * region.height() * 2 < self.width * self.height {
-                // Keep just the part the paste covers, so small pastes don't
-                // push older steps out of the history.
-                let part = |b: &Buffers| Buffers {
-                    dry: read_rows(&b.dry, self.width, region),
-                    wet: read_rows(&b.wet, self.width, region),
-                    relief: read_rows(&b.relief, self.width, region),
-                    wet_relief: read_rows(&b.wet_relief, self.width, region),
-                    water: read_rows(&b.water, self.width, region),
-                };
-                let after = self.layers[src.layer].canvas.read_region(region);
-                Some(Edit::Pixels { layer: src.layer, region, before: part(&src.original), after })
-            } else {
-                // Over half the canvas: the whole layer once is smaller than before + after.
-                Some(Edit::Wetness { layers: vec![(src.layer, src.original)], label: "Paste" })
-            };
+            // (Placed entirely off the canvas, no paint changed.)
+            let paint = (!src.shown.is_empty()).then(|| Edit::Tiles { layer: src.layer, change: self.layers[src.layer].canvas.change_since(&src.original) });
             let edits: Vec<Edit> = deselect.into_iter().chain(paint).collect();
             if edits.is_empty() {
                 return false;
@@ -240,10 +224,11 @@ impl Document {
         }
         if src.current.is_identity() {
             // Nothing changed: put the exact original back (no resampling blur).
-            self.layers[src.layer].canvas.swap_buffers(&mut src.original);
+            self.layers[src.layer].canvas.replace_paint(src.original);
             return false;
         }
-        let paint = Edit::Wetness { layers: vec![(src.layer, src.original)], label: "Transform" };
+        let change = self.layers[src.layer].canvas.change_since(&src.original);
+        let paint = Edit::Wetness { layers: vec![(src.layer, change)], label: "Transform" };
         match src.lifted {
             // The selection moves with the paint (one undo step for both).
             Some((_, _, sel)) => {
@@ -258,14 +243,14 @@ impl Document {
 
     /// Throw the transform away and put the layer back as it was.
     pub fn cancel_transform(&mut self) -> bool {
-        let Some(mut src) = self.transforming.take() else { return false };
+        let Some(src) = self.transforming.take() else { return false };
         if src.new_layer {
             self.layers.remove(src.layer);
             self.active = src.layer - 1;
             self.all_dirty = true;
             return true;
         }
-        self.layers[src.layer].canvas.swap_buffers(&mut src.original);
+        self.layers[src.layer].canvas.replace_paint(src.original);
         // A cancelled paste brings the selection back too.
         if let Some((_, Some(deselect))) = src.pasted {
             self.flip(deselect);
@@ -314,16 +299,5 @@ fn stacked(top: &Buffers, under: &Buffers) -> Buffers {
             .map(|i| (top.wet_relief[i] + if dries(i) { 0.0 } else { under.wet_relief[i] * uncovered(i) }).min(MAX_RELIEF))
             .collect(),
         water: (0..n).into_par_iter().map(|i| top.water[i].max(under.water[i] * uncovered(i))).collect(),
-    }
-}
-
-/// All of a layer's buffers with each pixel scaled by `k(i)` (0..=1).
-fn scaled_buffers(b: &Buffers, k: impl Fn(usize) -> f32 + Sync) -> Buffers {
-    Buffers {
-        dry: b.dry.par_iter().enumerate().map(|(i, p)| scale(*p, k(i))).collect(),
-        wet: b.wet.par_iter().enumerate().map(|(i, p)| scale(*p, k(i))).collect(),
-        relief: b.relief.par_iter().enumerate().map(|(i, h)| h * k(i)).collect(),
-        wet_relief: b.wet_relief.par_iter().enumerate().map(|(i, h)| h * k(i)).collect(),
-        water: b.water.par_iter().enumerate().map(|(i, w)| w * k(i)).collect(),
     }
 }

@@ -45,7 +45,7 @@ impl Document {
             self.active = index.min(self.layers.len() - 1);
             self.all_dirty = true;
             self.history.seal();
-            self.history.record(Edit::RemoveLayer { index, layer });
+            self.history.record(Edit::RemoveLayer { index, layer: Box::new(layer) });
             self.history.seal();
         }
     }
@@ -218,7 +218,6 @@ impl Document {
             return false;
         }
         let below = upper - 1;
-        let n = self.width * self.height;
         let (u, b) = (&self.layers[upper], &self.layers[below]);
         // (A layer from another group brings that group's opacity along.)
         let in_other_group = u.group != b.group;
@@ -235,18 +234,21 @@ impl Document {
         // The upper layer's blend mode is baked in; the merged layer keeps the lower one's.
         let mode = u.blend;
         // Both layers' masks are baked in (the merged layer has no mask).
-        let dry: Vec<[f32; 4]> = (0..n).map(|i| blend(scale(u.shown_pixel(i), uo), scale(b.shown_pixel(i), bo), mode)).collect();
+        let (w, h) = (self.width, self.height);
+        let dry = Plane::from_fn(w, h, |x, y| blend(scale(u.shown_at(x, y), uo), scale(b.shown_at(x, y), bo), mode));
         // Thick paint stacks: the merged layer is as thick as both were.
         // Thick paint keeps its look: each layer's relief is scaled by its
         // impasto depth relative to the depth the merged layer is shown with.
         let (du, db) = (self.layer_impasto(upper), self.layer_impasto(below));
         let (ku, kb) = if db > 0.0 { (uo * du / db, bo) } else { (uo, bo) };
-        let relief = (0..n).map(|i| (u.canvas.relief()[i] * ku * u.mask_at(i) + b.canvas.relief()[i] * kb * b.mask_at(i)).min(MAX_RELIEF)).collect();
+        let thick = |l: &Layer, k: f32, x: usize, y: usize| l.canvas.relief().at(x, y) * k * l.mask_at(y * w + x);
+        let relief = Plane::from_fn(w, h, |x, y| (thick(u, ku, x, y) + thick(b, kb, x, y)).min(MAX_RELIEF));
         // (Merging dries the paint, so all of its thickness is dry.)
-        let mut merged = Buffers { dry, wet: vec![[0.0; 4]; n], relief, wet_relief: vec![0.0; n], water: vec![0.0; n] };
+        let merged = LayerPaint { dry, relief, ..LayerPaint::blank(w, h) };
         // Put the merged pixels into the lower layer (keeping its old ones for undo).
-        self.layers[below].canvas.swap_buffers(&mut merged);
-        let mut edits = vec![Edit::Wetness { layers: vec![(below, merged)], label: "Merge" }];
+        let canvas = &mut self.layers[below].canvas;
+        let old = canvas.replace_paint(merged);
+        let mut edits = vec![Edit::Wetness { layers: vec![(below, canvas.change_since(&old))], label: "Merge" }];
         if let Some(old) = self.layers[below].mask.take() {
             edits.push(Edit::LayerMask { layer: below, other: Some(old), label: "Merge" });
         }
@@ -259,7 +261,7 @@ impl Document {
             edits.push(Edit::Visibility { layer: below });
         }
         let removed = self.layers.remove(upper);
-        edits.push(Edit::RemoveLayer { index: upper, layer: removed });
+        edits.push(Edit::RemoveLayer { index: upper, layer: Box::new(removed) });
         self.active = below;
         self.all_dirty = true;
         self.record_batch(edits, "Merge down");
@@ -276,7 +278,7 @@ impl Document {
         let mut edits = Vec::new();
         for &i in visible.iter().rev() {
             let layer = self.layers.remove(i);
-            edits.push(Edit::RemoveLayer { index: i, layer });
+            edits.push(Edit::RemoveLayer { index: i, layer: Box::new(layer) });
         }
         let index = visible[0];
         self.layers.insert(index, merged);
@@ -301,9 +303,8 @@ impl Document {
     }
 
     fn merged_visible_layer(&mut self, name: &str) -> Layer {
-        let n = self.width * self.height;
         let plan = self.plan();
-        let pixels: Vec<[f32; 4]> = (0..n).map(|i| self.stack(&plan, i, [0.0; 4]).0).collect();
+        let dry = Plane::from_fn(self.width, self.height, |x, y| self.stack(&plan, x, y, [0.0; 4]).0);
         // Bake each layer's impasto depth in, relative to the painting's (the merged layer uses that).
         let global = self.surface.settings().impasto_depth;
         let weights: Vec<f32> = (0..self.layers.len())
@@ -312,11 +313,10 @@ impl Document {
                 if global > 0.0 { w * self.layer_impasto(i) / global } else { w }
             })
             .collect();
-        let relief = (0..n).map(|i| self.layers.iter().zip(&weights).map(|(l, w)| l.canvas.relief()[i] * w).sum::<f32>().min(MAX_RELIEF)).collect();
+        let thick = |x, y| self.layers.iter().zip(&weights).map(|(l, w)| l.canvas.relief().at(x, y) * w).sum::<f32>().min(MAX_RELIEF);
+        let relief = Plane::from_fn(self.width, self.height, thick);
         let mut layer = self.new_layer(name);
-        layer.canvas.set_pixels(pixels, None);
-        layer.canvas.set_relief(relief, None);
-        layer.canvas.take_changed();
+        layer.canvas.replace_paint(LayerPaint { dry, relief, ..LayerPaint::blank(self.width, self.height) });
         layer
     }
 
@@ -324,14 +324,14 @@ impl Document {
     pub fn clear_active_layer(&mut self) -> bool {
         let i = self.active;
         let canvas = &mut self.layers[i].canvas;
-        if !canvas.dry_pixels().iter().any(|p| p[3] > 0.0) && !canvas.has_wet_paint() {
+        if !canvas.dry_pixels().any(|p| p[3] > 0.0) && !canvas.has_wet_paint() {
             return false;
         }
-        let mut empty = Buffers::empty(self.width * self.height);
-        canvas.swap_buffers(&mut empty);
+        let old = canvas.replace_paint(LayerPaint::blank(self.width, self.height));
+        let change = canvas.change_since(&old);
         self.all_dirty = true;
         self.history.seal();
-        self.history.record(Edit::Wetness { layers: vec![(i, empty)], label: "Clear layer" });
+        self.history.record(Edit::Wetness { layers: vec![(i, change)], label: "Clear layer" });
         self.history.seal();
         true
     }

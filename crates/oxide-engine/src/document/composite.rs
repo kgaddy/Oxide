@@ -76,7 +76,7 @@ impl Document {
         data.par_chunks_mut(w).enumerate().for_each(|(row, line)| {
             let start = (y0 + row) * self.width + x0;
             for (layer, k) in &thick {
-                let relief = &layer.canvas.relief()[start..start + w];
+                let relief = layer.canvas.relief().row(y0 + row, x0, x1).flatten();
                 let k = *k;
                 match &layer.mask {
                     // Masked-out paint casts no relief.
@@ -161,7 +161,7 @@ impl Document {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let p = self.composite_at(y * self.width + x);
+        let p = self.composite_and_coverage(&self.plan(), x, y).0;
         Some(Color { r: p[0], g: p[1], b: p[2], a: 1.0 })
     }
 
@@ -179,7 +179,7 @@ impl Document {
         let mut sum = [0.0f32; 3];
         for py in y0..=y1 {
             for px in x0..=x1 {
-                let p = self.composite_and_coverage(&plan, py * self.width + px).0;
+                let p = self.composite_and_coverage(&plan, px, py).0;
                 for c in 0..3 {
                     sum[c] += p[c];
                 }
@@ -221,14 +221,14 @@ impl Document {
         steps
     }
 
-    /// Pixel `i` of the plan's layers over `base` (premultiplied), plus how much paint covers it.
-    pub(super) fn stack(&self, plan: &[Step], i: usize, base: [f32; 4]) -> ([f32; 4], f32) {
+    /// Pixel (x, y) of the plan's layers over `base` (premultiplied), plus how much paint covers it.
+    pub(super) fn stack(&self, plan: &[Step], x: usize, y: usize, base: [f32; 4]) -> ([f32; 4], f32) {
         let mut out = base;
         let mut coverage = 0.0;
         for step in plan {
             match step {
                 Step::Layer(n, opacity, mode) => {
-                    let p = scale(self.layers[*n].shown_pixel(i), *opacity);
+                    let p = scale(self.layers[*n].shown_at(x, y), *opacity);
                     out = blend(p, out, *mode);
                     coverage = p[3] + coverage * (1.0 - p[3]);
                 }
@@ -240,7 +240,7 @@ impl Document {
                 Step::Group(members, opacity) => {
                     let (mut g, mut alone) = (out, 0.0f32);
                     for (n, o, mode) in members {
-                        let p = scale(self.layers[*n].shown_pixel(i), *o);
+                        let p = scale(self.layers[*n].shown_at(x, y), *o);
                         g = blend(p, g, *mode);
                         alone = p[3] + alone * (1.0 - p[3]);
                     }
@@ -253,19 +253,15 @@ impl Document {
         (out, coverage)
     }
 
-    /// The finished color at pixel `i` (premultiplied, opaque) plus how much
+    /// The finished color at (x, y) (premultiplied, opaque) plus how much
     /// paint covers it, in one pass over the layers.
-    fn composite_and_coverage(&self, plan: &[Step], i: usize) -> ([f32; 4], f32) {
-        self.stack(plan, i, premultiply(Color { a: 1.0, ..self.paper }))
-    }
-
-    fn composite_at(&self, i: usize) -> [f32; 4] {
-        self.composite_and_coverage(&self.plan(), i).0
+    fn composite_and_coverage(&self, plan: &[Step], x: usize, y: usize) -> ([f32; 4], f32) {
+        self.stack(plan, x, y, premultiply(Color { a: 1.0, ..self.paper }))
     }
 
     /// Tint a finished pixel blue in proportion to the wettest visible paint there.
-    fn tint_wet(&self, p: [f32; 4], i: usize) -> [f32; 4] {
-        let wet = self.layers.iter().enumerate().filter(|(n, _)| self.layer_shown(*n)).map(|(_, l)| l.canvas.wet_pixels()[i][3]).fold(0.0_f32, f32::max);
+    fn tint_wet(&self, p: [f32; 4], x: usize, y: usize) -> [f32; 4] {
+        let wet = self.layers.iter().enumerate().filter(|(n, _)| self.layer_shown(*n)).map(|(_, l)| l.canvas.wet_pixels().at(x, y)[3]).fold(0.0_f32, f32::max);
         let t = 0.45 * wet;
         let tint = [0.25, 0.55, 1.0];
         [p[0] + (tint[0] - p[0]) * t, p[1] + (tint[1] - p[1]) * t, p[2] + (tint[2] - p[2]) * t, p[3]]
@@ -287,14 +283,13 @@ impl Document {
             let y = region.y0 + row;
             for (col, px) in line.iter_mut().enumerate() {
                 let x = region.x0 + col;
-                let i = y * self.width + x;
                 let p = if include_paper {
-                    let (p, coverage) = self.composite_and_coverage(&plan, i);
+                    let (p, coverage) = self.composite_and_coverage(&plan, x, y);
                     let p = self.light_pixel(x, y, p, coverage, true, &lit, relief.as_ref());
                     [p[0], p[1], p[2], 1.0]
                 } else {
                     // Layers only, over nothing.
-                    let p = self.stack(&plan, i, [0.0; 4]).0;
+                    let p = self.stack(&plan, x, y, [0.0; 4]).0;
                     self.light_pixel(x, y, p, p[3], false, &lit, relief.as_ref())
                 };
                 *px = straight(p);
@@ -338,13 +333,12 @@ impl Document {
             let y = region.y0 + row;
             for (col, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let x = region.x0 + col;
-                let i = y * self.width + x;
-                let (p, coverage) = self.composite_and_coverage(&plan, i);
+                let (p, coverage) = self.composite_and_coverage(&plan, x, y);
                 // Light the paper texture (strong on bare paper, softer through
                 // paint) and the thick paint's relief.
                 let mut p = self.light_pixel(x, y, p, coverage, true, &lit, relief.as_ref());
                 if self.show_wet {
-                    p = self.tint_wet(p, i);
+                    p = self.tint_wet(p, x, y);
                 }
                 // Paper is opaque, so the result is opaque: no unpremultiply needed.
                 *px = [to_u8(p[0]), to_u8(p[1]), to_u8(p[2]), 255];

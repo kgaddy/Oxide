@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use crate::blend::{BlendMode, blend};
-use crate::canvas::{Buffers, MAX_RELIEF, over, premultiply, scale};
+use crate::canvas::{Buffers, LayerPaint, MAX_RELIEF, Plane, over, premultiply, scale};
 use crate::history::{Edit, History, LayerFlagSet};
 use crate::paper::{Paper, PaperSettings};
 use crate::selection::{self, SelectMode, SelectShape};
@@ -67,10 +67,17 @@ pub struct Layer {
 
 impl Layer {
     /// Pixel `i` as shown: its paint with the mask applied (premultiplied).
+    /// (Pixels count row by row.)
     pub fn shown_pixel(&self, i: usize) -> [f32; 4] {
-        let p = self.canvas.combined(i);
+        self.shown_at(i % self.canvas.width(), i / self.canvas.width())
+    }
+
+    /// Pixel (x, y) as shown.
+    #[inline]
+    fn shown_at(&self, x: usize, y: usize) -> [f32; 4] {
+        let p = self.canvas.combined_at(x, y);
         match &self.mask {
-            Some(m) if m.enabled => scale(p, m.data[i]),
+            Some(m) if m.enabled => scale(p, m.data[y * self.canvas.width() + x]),
             _ => p,
         }
     }
@@ -113,9 +120,9 @@ pub struct Document {
     all_dirty: bool,
     next_layer_number: usize,
     history: History,
-    /// A copy of the active layer taken when a stroke starts, so we know
-    /// what the pixels and wetness looked like before it (for undo).
-    stroke_snapshot: Option<StrokeSnapshot>,
+    /// The layer a stroke is being painted on. Its canvas keeps what the
+    /// stroke paints over (for undo).
+    stroke_layer: Option<usize>,
     /// An untouched copy of the layer being transformed (⌘T), while the
     /// transform is still being adjusted.
     transforming: Option<TransformSource>,
@@ -147,15 +154,6 @@ pub struct Document {
 /// Default print resolution for new paintings.
 pub const DEFAULT_DPI: f32 = 200.0;
 
-struct StrokeSnapshot {
-    layer: usize,
-    dry: Vec<[f32; 4]>,
-    wet: Vec<[f32; 4]>,
-    relief: Vec<f32>,
-    wet_relief: Vec<f32>,
-    water: Vec<f32>,
-}
-
 impl Document {
     /// A new painting on perfectly smooth paper.
     pub fn new(width: usize, height: usize, paper: Color) -> Self {
@@ -173,7 +171,7 @@ impl Document {
             all_dirty: true,
             next_layer_number: 1,
             history: History::new(),
-            stroke_snapshot: None,
+            stroke_layer: None,
             transforming: None,
             show_wet: false,
             surface: Arc::new(Paper::new(surface)),
@@ -213,7 +211,7 @@ impl Document {
             all_dirty: true,
             next_layer_number,
             history: History::new(),
-            stroke_snapshot: None,
+            stroke_layer: None,
             transforming: None,
             show_wet: false,
             surface,
@@ -292,32 +290,16 @@ impl Document {
     /// Call before painting into [`Document::active_canvas`]. Remembers the
     /// layer's current pixels so the stroke can be undone.
     pub fn begin_stroke(&mut self) {
-        let layer = self.active;
-        let canvas = &mut self.layers[layer].canvas;
+        // A stroke that never ended isn't recorded.
+        if let Some(layer) = self.stroke_layer.take().and_then(|i| self.layers.get_mut(i)) {
+            layer.canvas.take_backup(None);
+        }
+        self.stroke_layer = Some(self.active);
+        let canvas = &mut self.layers[self.active].canvas;
         canvas.take_changed();
-        // Reuse the previous snapshot's memory if we have one (saves big allocations).
-        let mut snapshot = self.stroke_snapshot.take().unwrap_or(StrokeSnapshot {
-            layer,
-            dry: Vec::new(),
-            wet: Vec::new(),
-            relief: Vec::new(),
-            wet_relief: Vec::new(),
-            water: Vec::new(),
-        });
-        snapshot.layer = layer;
         // Paint only inside the selection.
         canvas.set_clip(self.selection.clone());
-        snapshot.dry.clear();
-        snapshot.dry.extend_from_slice(canvas.dry_pixels());
-        snapshot.wet.clear();
-        snapshot.wet.extend_from_slice(canvas.wet_pixels());
-        snapshot.relief.clear();
-        snapshot.relief.extend_from_slice(canvas.relief());
-        snapshot.wet_relief.clear();
-        snapshot.wet_relief.extend_from_slice(canvas.wet_relief());
-        snapshot.water.clear();
-        snapshot.water.extend_from_slice(canvas.water());
-        self.stroke_snapshot = Some(snapshot);
+        canvas.start_backup();
     }
 
     /// The layer being painted on.
@@ -327,34 +309,13 @@ impl Document {
 
     /// Call when the stroke is finished. Records what changed as one undo step.
     pub fn end_stroke(&mut self) {
-        if let Some(snapshot) = &self.stroke_snapshot {
-            let layer = snapshot.layer;
-            self.layers[layer].canvas.set_clip(None);
+        let Some(layer) = self.stroke_layer.take() else { return };
+        let Some(canvas) = self.layers.get_mut(layer).map(|l| &mut l.canvas) else { return };
+        canvas.set_clip(None);
+        let changed = canvas.take_changed();
+        if let Some(change) = canvas.take_backup(changed).filter(|c| !c.is_empty()) {
+            self.record_alone(Edit::Tiles { layer, change });
         }
-        let Some(snapshot) = self.stroke_snapshot.as_ref() else { return };
-        let layer = snapshot.layer;
-        let canvas = &mut self.layers[layer].canvas;
-        let Some(region) = canvas.take_changed() else { return };
-        let after = canvas.read_region(region);
-        let n = region.width() * region.height();
-        let mut before = Buffers {
-            dry: Vec::with_capacity(n),
-            wet: Vec::with_capacity(n),
-            relief: Vec::with_capacity(n),
-            wet_relief: Vec::with_capacity(n),
-            water: Vec::with_capacity(n),
-        };
-        for y in region.y0..region.y1 {
-            let row = y * self.width + region.x0..y * self.width + region.x1;
-            before.dry.extend_from_slice(&snapshot.dry[row.clone()]);
-            before.wet.extend_from_slice(&snapshot.wet[row.clone()]);
-            before.relief.extend_from_slice(&snapshot.relief[row.clone()]);
-            before.wet_relief.extend_from_slice(&snapshot.wet_relief[row.clone()]);
-            before.water.extend_from_slice(&snapshot.water[row]);
-        }
-        self.history.seal();
-        self.history.record(Edit::Pixels { layer, region, before, after });
-        self.history.seal();
     }
 
     // ----- Surface (paper texture) -----
@@ -411,20 +372,15 @@ impl Document {
         let mut changed = Vec::new();
         for i in layers {
             let canvas = &mut self.layers[i].canvas;
-            let has_something_to_move = if to_wet { canvas.dry_pixels().iter().any(|p| p[3] > 0.0) } else { canvas.has_wet_paint() || canvas.has_water() };
+            let has_something_to_move = if to_wet { canvas.dry_pixels().any(|p| p[3] > 0.0) } else { canvas.has_wet_paint() || canvas.has_water() };
             if !has_something_to_move {
                 continue;
             }
-            let n = canvas.dry_pixels().len();
-            let merged: Vec<[f32; 4]> = (0..n).map(|p| canvas.combined(p)).collect();
-            let (dry, wet) = if to_wet { (vec![[0.0; 4]; n], merged) } else { (merged, vec![[0.0; 4]; n]) };
-            // Drying doesn't change how thick the paint is, only whether it can still move.
-            let relief = canvas.relief().to_vec();
-            let wet_relief = if to_wet { relief.clone() } else { vec![0.0; n] };
-            // Drying takes the water too; rewet paint is workable but doesn't flow.
-            let mut buffers = Buffers { dry, wet, relief, wet_relief, water: vec![0.0; n] };
-            canvas.swap_buffers(&mut buffers); // now holds the old buffers
-            changed.push((i, buffers));
+            // Drying doesn't change how thick the paint is, only whether it can
+            // still move. It takes the water too; rewet paint is workable but doesn't flow.
+            let merged = if to_wet { canvas.paint().all_wet() } else { canvas.paint().all_dry() };
+            let old = canvas.replace_paint(merged);
+            changed.push((i, canvas.change_since(&old)));
         }
         if !changed.is_empty() {
             self.all_dirty = true;

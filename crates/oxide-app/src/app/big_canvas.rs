@@ -11,8 +11,8 @@ const GB: f64 = (1u64 << 30) as f64;
 /// Ask before making a canvas whose layers need more than this.
 const CONFIRM_BYTES: f64 = 2.0 * GB;
 
-/// Memory for `layers` layers of this size. (Painting needs one more layer's
-/// worth on top, plus undo.)
+/// Memory for `layers` layers of this size, painted all over. (Empty areas
+/// take none; undo comes on top.)
 pub(super) fn canvas_bytes(width: usize, height: usize, layers: usize) -> f64 {
     width as f64 * height as f64 * layers as f64 * Buffers::BYTES_PER_PIXEL as f64
 }
@@ -47,11 +47,11 @@ impl OxideApp {
             ui.set_width(380.0);
             ui.heading("Very large canvas");
             let each = size_text(canvas_bytes(width, height, 1));
-            ui.label(format!("{width} × {height} px needs about {each} of memory for each layer."));
+            ui.label(format!("{width} × {height} px needs up to about {each} of memory for each layer."));
             if layers > 1 {
-                ui.label(format!("That's about {} for the painting's {layers} layers.", size_text(canvas_bytes(width, height, layers))));
+                ui.label(format!("That's up to about {} for the painting's {layers} layers.", size_text(canvas_bytes(width, height, layers))));
             }
-            ui.label(format!("Painting needs about {each} more, plus undo. If your computer runs out of memory, Oxide can become very slow or crash."));
+            ui.label("Empty areas take no memory, but the more you paint, the more it needs, plus undo. If your computer runs out of memory, Oxide can become very slow or crash.");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 back = ui.button("Go Back").clicked();

@@ -5,6 +5,13 @@ use crate::spectral::{Pigment, mix_pigments};
 use crate::tip::DabTexture;
 use crate::{Brush, Region};
 
+mod layer_paint;
+mod plane;
+pub use layer_paint::LayerPaint;
+pub(crate) use layer_paint::PaintChange;
+pub(crate) use plane::TILE;
+pub use plane::{Plane, Sample};
+
 /// An RGBA color with each channel in 0.0..=1.0 (not premultiplied).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
@@ -172,16 +179,14 @@ pub struct Bands<'a> {
 pub struct Canvas {
     width: usize,
     height: usize,
-    dry: Vec<[f32; 4]>,
-    wet: Vec<[f32; 4]>,
-    /// Paint thickness (impasto), 0 = flat. Lit when the painting is shown.
-    relief: Vec<f32>,
-    /// The part of `relief` that is still wet: the next stroke can move it.
-    /// Dried thickness stays put, and new paint piles on top of it.
-    wet_relief: Vec<f32>,
-    /// Watercolor: how wet the paper is (0 dry ..= 1 soaked). Water dries
-    /// over time ([`Canvas::evaporate`]); where it's gone, wet paint dries.
-    water: Vec<f32>,
+    /// The paint itself, wet and dry:
+    /// - `relief` is its thickness (impasto), 0 = flat. Lit when the painting is shown.
+    /// - `wet_relief` is the part of that which is still wet: the next stroke
+    ///   can move it. Dried thickness stays put, and new paint piles on top of it.
+    /// - `water` is for watercolor: how wet the paper is (0 dry ..= 1 soaked).
+    ///   It dries over time ([`Canvas::evaporate`]); where it's gone, wet
+    ///   paint dries.
+    paint: LayerPaint,
     /// Might any pixel hold water? (Exact after whole-layer changes.)
     has_water: bool,
     /// Might any pixel have relief? (Exact after whole-layer changes; set as
@@ -203,18 +208,23 @@ pub struct Canvas {
     /// The selection while a stroke is painted (0..=1 per pixel): dabs only
     /// work inside it. None = no selection.
     clip: Option<Arc<Vec<f32>>>,
+    /// The paint as it was before the stroke being painted (for undo).
+    before: Option<LayerPaint>,
 }
 
 impl Canvas {
     pub fn new(width: usize, height: usize, background: Color) -> Self {
-        let mut canvas = Canvas {
+        let mut canvas = Self::holding(width, height, LayerPaint::blank(width, height));
+        canvas.clear(background);
+        canvas
+    }
+
+    /// A layer with this paint on it, to be counted (`paint_replaced`).
+    fn holding(width: usize, height: usize, paint: LayerPaint) -> Self {
+        Canvas {
             width,
             height,
-            dry: vec![[0.0; 4]; width * height],
-            wet: vec![[0.0; 4]; width * height],
-            relief: vec![0.0; width * height],
-            wet_relief: vec![0.0; width * height],
-            water: vec![0.0; width * height],
+            paint,
             has_water: false,
             has_relief: false,
             wet_count: 0,
@@ -223,9 +233,66 @@ impl Canvas {
             surface: None,
             preserve_alpha: false,
             clip: None,
-        };
-        canvas.clear(background);
-        canvas
+            before: None,
+        }
+    }
+
+    /// Everything painted on this layer. Copying it is cheap (see [`LayerPaint`]).
+    pub fn paint(&self) -> &LayerPaint {
+        &self.paint
+    }
+
+    /// Replace everything on the layer, and get what was there (drying,
+    /// rewetting, clearing, merging, transforming).
+    pub fn replace_paint(&mut self, paint: LayerPaint) -> LayerPaint {
+        assert_eq!(paint.dry.len(), self.width * self.height, "paint must match the canvas size");
+        let old = std::mem::replace(&mut self.paint, paint);
+        self.paint_replaced();
+        old
+    }
+
+    /// The paint was replaced as a whole: work out what's on it again.
+    fn paint_replaced(&mut self) {
+        self.has_water = self.paint.water.any(|&w| w > 0.0);
+        self.has_relief = self.paint.relief.any(|&h| h > 0.0);
+        self.recount_wet();
+        self.mark_dirty(self.bounds());
+    }
+
+    /// The memory this layer's paint takes. Empty areas take none.
+    pub fn bytes(&self) -> usize {
+        self.paint.bytes()
+    }
+
+    // ----- Undo -----
+
+    /// From now on, remember what's painted over (forgetting anything earlier).
+    pub(crate) fn start_backup(&mut self) {
+        self.before = Some(self.paint.clone());
+    }
+
+    /// Stop remembering, and get what has changed inside `region`. Nothing if
+    /// it wasn't remembering.
+    pub(crate) fn take_backup(&mut self, region: Option<Region>) -> Option<PaintChange> {
+        let (before, region) = (self.before.take()?, region?);
+        self.paint.drop_blank_tiles(region);
+        Some(self.paint.change_since(&before, region))
+    }
+
+    /// Like [`Canvas::read_region`], but as it was when the backup started.
+    pub(crate) fn read_region_before(&self, region: Region) -> Buffers {
+        self.before.as_ref().unwrap_or(&self.paint).read_region(region)
+    }
+
+    /// What has changed since the layer looked like `before`.
+    pub(crate) fn change_since(&self, before: &LayerPaint) -> PaintChange {
+        self.paint.change_since(before, self.bounds())
+    }
+
+    /// Undo `change` (or redo it, if it was undone).
+    pub(crate) fn swap_change(&mut self, change: &mut PaintChange) {
+        self.paint.swap(change);
+        self.paint_replaced();
     }
 
     pub fn width(&self) -> usize {
@@ -242,74 +309,75 @@ impl Canvas {
     /// transparency, erasing does nothing and filling only recolors paint
     /// that's already there (its coverage stays the same).
     pub fn apply_amount(&mut self, amount: &[f32], region: Region, color: Option<Color>) {
-        if self.preserve_alpha && color.is_none() {
+        let preserve_alpha = self.preserve_alpha;
+        if preserve_alpha && color.is_none() {
             return;
         }
         let paint = color.map(premultiply);
-        for y in region.y0..region.y1 {
-            for x in region.x0..region.x1 {
-                let i = y * self.width + x;
-                let k = amount[i];
-                if k <= 0.0 {
-                    continue;
+        self.edit_strips(region, |i, b, n| {
+            let k = amount[i];
+            if k <= 0.0 {
+                return;
+            }
+            match paint {
+                None => {
+                    b.dry[n] = scale(b.dry[n], 1.0 - k);
+                    b.wet[n] = scale(b.wet[n], 1.0 - k);
+                    b.relief[n] *= 1.0 - k;
+                    b.wet_relief[n] *= 1.0 - k;
                 }
-                match paint {
-                    None => {
-                        let was_wet = self.wet[i][3] > 0.0;
-                        self.dry[i] = scale(self.dry[i], 1.0 - k);
-                        self.wet[i] = scale(self.wet[i], 1.0 - k);
-                        self.relief[i] *= 1.0 - k;
-                        self.wet_relief[i] *= 1.0 - k;
-                        if was_wet && self.wet[i][3] <= 0.0 {
-                            self.wet_count -= 1;
-                        }
+                Some(p) => {
+                    // Fill: wet paint here dries under the new paint (like dry media).
+                    if b.wet[n][3] > 0.0 {
+                        b.dry[n] = over(b.wet[n], b.dry[n]);
+                        b.wet[n] = [0.0; 4];
+                        b.wet_relief[n] = 0.0;
                     }
-                    Some(p) => {
-                        // Fill: wet paint here dries under the new paint (like dry media).
-                        if self.wet[i][3] > 0.0 {
-                            self.dry[i] = over(self.wet[i], self.dry[i]);
-                            self.wet[i] = [0.0; 4];
-                            self.wet_relief[i] = 0.0;
-                            self.wet_count -= 1;
-                        }
-                        self.dry[i] = if self.preserve_alpha {
-                            // Recolor toward the fill, keeping how much paint is here.
-                            let d = self.dry[i];
-                            std::array::from_fn(|c| if c == 3 { d[3] } else { d[c] + (p[c] * d[3] - d[c]) * k })
-                        } else {
-                            over(scale(p, k), self.dry[i])
-                        };
-                    }
+                    b.dry[n] = if preserve_alpha {
+                        // Recolor toward the fill, keeping how much paint is here.
+                        let d = b.dry[n];
+                        std::array::from_fn(|c| if c == 3 { d[3] } else { d[c] + (p[c] * d[3] - d[c]) * k })
+                    } else {
+                        over(scale(p, k), b.dry[n])
+                    };
                 }
             }
+        });
+    }
+
+    /// Change every pixel in `region` with `f(pixel, buffers, its place in
+    /// the buffers)`, a strip at a time so it never needs a copy of it all.
+    fn edit_strips(&mut self, region: Region, f: impl Fn(usize, &mut Buffers, usize)) {
+        if region.is_empty() {
+            return;
         }
-        self.mark_changed(region);
+        for row in region.y0 / TILE..region.y1.div_ceil(TILE) {
+            let strip = Region::new(region.x0, region.y0.max(row * TILE), region.x1, region.y1.min((row + 1) * TILE));
+            let mut b = self.read_region(strip);
+            for y in 0..strip.height() {
+                for x in 0..strip.width() {
+                    f((strip.y0 + y) * self.width + strip.x0 + x, &mut b, y * strip.width() + x);
+                }
+            }
+            self.write_region(strip, &b);
+        }
     }
 
     /// Like [`Canvas::apply_amount`] with a color, but the paint goes on
     /// **wet**, over the wet paint already there, so it can be blended
     /// afterwards. Dried paint underneath stays as it is. Flat (no thickness).
     pub fn apply_amount_wet(&mut self, amount: &[f32], region: Region, color: Color) {
-        let paint = premultiply(color);
-        for y in region.y0..region.y1 {
-            for x in region.x0..region.x1 {
-                let i = y * self.width + x;
-                let mut k = amount[i];
-                if self.preserve_alpha {
-                    // Lock transparency: only as much as there's already paint here.
-                    k *= over(self.wet[i], self.dry[i])[3];
-                }
-                if k <= 0.0 {
-                    continue;
-                }
-                let was_wet = self.wet[i][3] > 0.0;
-                self.wet[i] = over(scale(paint, k), self.wet[i]);
-                if !was_wet && self.wet[i][3] > 0.0 {
-                    self.wet_count += 1;
-                }
+        let (paint, preserve_alpha) = (premultiply(color), self.preserve_alpha);
+        self.edit_strips(region, |i, b, n| {
+            let mut k = amount[i];
+            if preserve_alpha {
+                // Lock transparency: only as much as there's already paint here.
+                k *= over(b.wet[n], b.dry[n])[3];
             }
-        }
-        self.mark_changed(region);
+            if k > 0.0 {
+                b.wet[n] = over(scale(paint, k), b.wet[n]);
+            }
+        });
     }
 
     /// The area changed since the last [`Canvas::take_changed`], without resetting it.
@@ -332,19 +400,13 @@ impl Canvas {
     }
 
     fn put_wet_region(&mut self, region: Region, wet: &[[f32; 4]]) {
-        let w = region.width();
-        for (row, y) in (region.y0..region.y1).enumerate() {
-            for x in region.x0..region.x1 {
-                let i = y * self.width + x;
-                let new = wet[row * w + (x - region.x0)];
-                match (self.wet[i][3] > 0.0, new[3] > 0.0) {
-                    (false, true) => self.wet_count += 1,
-                    (true, false) => self.wet_count -= 1,
-                    _ => {}
-                }
-                self.wet[i] = new;
-            }
-        }
+        let before = self.wet_pixels_in(region);
+        self.paint.wet.write_region(region, wet);
+        self.wet_count = self.wet_count - before + wet.iter().filter(|p| p[3] > 0.0).count();
+    }
+
+    fn wet_pixels_in(&self, region: Region) -> usize {
+        (region.y0..region.y1).flat_map(|y| self.paint.wet.row(y, region.x0, region.x1)).flatten().filter(|p| p[3] > 0.0).count()
     }
 
     pub fn preserve_alpha(&self) -> bool {
@@ -365,28 +427,28 @@ impl Canvas {
     }
 
     /// The dry paint (premultiplied RGBA), row by row.
-    pub fn dry_pixels(&self) -> &[[f32; 4]] {
-        &self.dry
+    pub fn dry_pixels(&self) -> &Plane<[f32; 4]> {
+        &self.paint.dry
     }
 
     /// The wet paint on top (premultiplied RGBA), row by row.
-    pub fn wet_pixels(&self) -> &[[f32; 4]] {
-        &self.wet
+    pub fn wet_pixels(&self) -> &Plane<[f32; 4]> {
+        &self.paint.wet
     }
 
     /// Paint thickness (impasto), row by row.
-    pub fn relief(&self) -> &[f32] {
-        &self.relief
+    pub fn relief(&self) -> &Plane<f32> {
+        &self.paint.relief
     }
 
     /// How much of the thickness is still wet, row by row.
-    pub fn wet_relief(&self) -> &[f32] {
-        &self.wet_relief
+    pub fn wet_relief(&self) -> &Plane<f32> {
+        &self.paint.wet_relief
     }
 
     /// Watercolor: how wet the paper is, row by row (0 dry ..= 1 soaked).
-    pub fn water(&self) -> &[f32] {
-        &self.water
+    pub fn water(&self) -> &Plane<f32> {
+        &self.paint.water
     }
 
     /// Might any pixel hold water?
@@ -396,9 +458,11 @@ impl Canvas {
 
     /// Replace the water map (loading a file). None = dry paper.
     pub fn set_water(&mut self, water: Option<Vec<f32>>) {
-        self.water = water.unwrap_or_else(|| vec![0.0; self.width * self.height]);
-        assert_eq!(self.water.len(), self.width * self.height, "water size must match canvas size");
-        self.has_water = self.water.iter().any(|&w| w > 0.0);
+        self.paint.water = match water {
+            Some(water) => Plane::from_slice(self.width, self.height, &water),
+            None => Plane::blank(self.width, self.height),
+        };
+        self.has_water = self.paint.water.any(|&w| w > 0.0);
     }
 
     /// Let the paper dry by `amount` (water 1 = soaked dries in `amount` 1).
@@ -410,49 +474,67 @@ impl Canvas {
         if !self.has_water || amount <= 0.0 {
             return false;
         }
-        let width = self.width;
-        // Per row: how many pixels' wet paint dried, and whether any water is left.
-        let rows: Vec<(isize, bool, bool)> = self
-            .water
-            .par_chunks_mut(width)
-            .zip(self.wet.par_chunks_mut(width))
-            .zip(self.dry.par_chunks_mut(width))
-            .zip(self.wet_relief.par_chunks_mut(width))
-            .map(|(((water, wet), dry), wet_relief)| {
-                let (mut dried, mut left, mut touched) = (0isize, false, false);
-                for x in 0..width {
-                    if water[x] <= 0.0 {
+        /// What happened in one tile with water.
+        struct Dried {
+            tile: usize,
+            pixels: usize,
+            /// The first and last row (in the tile) where paint dried.
+            rows: Option<(usize, usize)>,
+            water_left: bool,
+        }
+        let LayerPaint { dry, wet, wet_relief, water, .. } = &mut self.paint;
+        let tiles: Vec<Dried> = water
+            .tiles
+            .par_iter_mut()
+            .zip(&mut wet.tiles)
+            .zip(&mut dry.tiles)
+            .zip(&mut wet_relief.tiles)
+            .enumerate()
+            .filter(|(_, (((water, _), _), _))| water.is_some())
+            .map(|(n, (((water_slot, wet), dry), wet_relief))| {
+                let water = plane::writable(water_slot);
+                let (mut dried, mut rows, mut left) = (0, None, false);
+                for i in 0..water.len() {
+                    if water[i] <= 0.0 {
                         continue;
                     }
-                    touched = true;
-                    water[x] -= amount;
-                    if water[x] > 0.0 {
+                    water[i] -= amount;
+                    if water[i] > 0.0 {
                         left = true;
                         continue;
                     }
-                    water[x] = 0.0;
-                    if wet[x][3] > 0.0 {
-                        dry[x] = over(wet[x], dry[x]);
-                        wet[x] = [0.0; 4];
-                        wet_relief[x] = 0.0;
+                    water[i] = 0.0;
+                    if wet.as_ref().is_some_and(|wet| wet[i][3] > 0.0) {
+                        let (wet, dry) = (plane::writable(wet), plane::writable(dry));
+                        dry[i] = over(wet[i], dry[i]);
+                        wet[i] = [0.0; 4];
+                        if wet_relief.is_some() {
+                            plane::writable(wet_relief)[i] = 0.0;
+                        }
                         dried += 1;
+                        let y = i / TILE;
+                        rows = Some(rows.map_or((y, y), |(first, _)| (first, y)));
                     }
                 }
-                (dried, left, touched)
+                if !left {
+                    *water_slot = None;
+                }
+                Dried { tile: n, pixels: dried, rows, water_left: left }
             })
             .collect();
         let mut first_last: Option<(usize, usize)> = None;
-        for (y, (dried, _, _)) in rows.iter().enumerate() {
-            self.wet_count = self.wet_count.checked_add_signed(-dried).expect("wet count stays in range");
-            if *dried > 0 {
-                first_last = Some(first_last.map_or((y, y), |(a, _)| (a, y)));
+        for Dried { tile, pixels, rows, .. } in &tiles {
+            self.wet_count = self.wet_count.checked_sub(*pixels).expect("wet count stays in range");
+            if let Some((a, b)) = rows {
+                let top = self.paint.water.tile_region(*tile).y0;
+                first_last = Some(first_last.map_or((top + a, top + b), |(first, last)| (first.min(top + a), last.max(top + b))));
             }
         }
-        self.has_water = rows.iter().any(|r| r.1);
+        self.has_water = tiles.iter().any(|t| t.water_left);
         if let Some((y0, y1)) = first_last {
-            self.mark_dirty(Region::new(0, y0, width, y1 + 1));
+            self.mark_dirty(Region::new(0, y0, self.width, y1 + 1));
         }
-        rows.iter().any(|r| r.2)
+        !tiles.is_empty()
     }
 
     /// Is there (possibly) any thick paint on this layer?
@@ -463,17 +545,18 @@ impl Canvas {
     /// Replace the thickness maps (loading a file, merging): total, and how
     /// much of it is wet (None = all dry).
     pub fn set_relief(&mut self, relief: Vec<f32>, wet_relief: Option<Vec<f32>>) {
-        assert_eq!(relief.len(), self.relief.len(), "relief size must match canvas size");
-        self.wet_relief = wet_relief.unwrap_or_else(|| vec![0.0; relief.len()]);
-        assert_eq!(self.wet_relief.len(), relief.len(), "wet relief size must match canvas size");
-        self.relief = relief;
-        self.has_relief = self.relief.iter().any(|&h| h > 0.0);
+        self.paint.relief = Plane::from_slice(self.width, self.height, &relief);
+        self.paint.wet_relief = match wet_relief {
+            Some(wet) => Plane::from_slice(self.width, self.height, &wet),
+            None => Plane::blank(self.width, self.height),
+        };
+        self.has_relief = self.paint.relief.any(|&h| h > 0.0);
         self.mark_changed(self.bounds());
     }
 
-    /// A copy of everything on this layer.
+    /// A copy of everything on this layer, one value per pixel.
     pub fn buffers(&self) -> Buffers {
-        Buffers { dry: self.dry.clone(), wet: self.wet.clone(), relief: self.relief.clone(), wet_relief: self.wet_relief.clone(), water: self.water.clone() }
+        self.read_region(self.bounds())
     }
 
     /// The paint at (x, y) (premultiplied): only the wet paint, or with
@@ -482,13 +565,20 @@ impl Canvas {
         if x < 0.0 || y < 0.0 || x >= self.width as f32 || y >= self.height as f32 {
             return None;
         }
-        let i = y as usize * self.width + x as usize;
-        Some(if include_dry { self.combined(i) } else { self.wet[i] })
+        let (x, y) = (x as usize, y as usize);
+        Some(if include_dry { self.combined_at(x, y) } else { self.paint.wet.at(x, y) })
     }
 
     /// What pixel `i` looks like: wet paint over dry paint (premultiplied).
+    /// (Pixels count row by row.)
     pub fn combined(&self, i: usize) -> [f32; 4] {
-        over(self.wet[i], self.dry[i])
+        self.combined_at(i % self.width, i / self.width)
+    }
+
+    /// What pixel (x, y) looks like: wet paint over dry paint (premultiplied).
+    #[inline]
+    pub fn combined_at(&self, x: usize, y: usize) -> [f32; 4] {
+        over(self.paint.wet.at(x, y), self.paint.dry.at(x, y))
     }
 
     /// The area covering the whole canvas.
@@ -501,12 +591,12 @@ impl Canvas {
         if x >= self.width || y >= self.height {
             return None;
         }
-        Some(unpremultiply(self.combined(y * self.width + x)))
+        Some(unpremultiply(self.combined_at(x, y)))
     }
 
     /// How wet pixel (x, y) is: the opacity of its wet paint, 0..=1.
     pub fn wetness_at(&self, x: usize, y: usize) -> f32 {
-        self.wet[y * self.width + x][3]
+        self.paint.wet.at(x, y)[3]
     }
 
     /// Is there any wet paint on this layer?
@@ -516,15 +606,12 @@ impl Canvas {
 
     /// Recount wet pixels after the wet buffer was replaced wholesale.
     fn recount_wet(&mut self) {
-        self.wet_count = self.wet.iter().filter(|p| p[3] > 0.0).count();
+        self.wet_count = self.paint.wet.count(|p| p[3] > 0.0);
     }
 
     pub fn clear(&mut self, color: Color) {
-        self.dry.fill(premultiply(color));
-        self.wet.fill([0.0; 4]);
-        self.relief.fill(0.0);
-        self.wet_relief.fill(0.0);
-        self.water.fill(0.0);
+        self.paint = LayerPaint::blank(self.width, self.height);
+        self.paint.dry = Plane::filled(self.width, self.height, premultiply(color));
         self.has_water = false;
         self.has_relief = false;
         self.wet_count = 0;
@@ -556,40 +643,16 @@ impl Canvas {
     /// same paper and lock-transparency setting. Used to crop a painting.
     pub fn cropped(&self, region: Region) -> Canvas {
         let (width, height) = (region.width(), region.height());
-        let b = self.read_region(region);
-        let mut canvas = Canvas {
-            width,
-            height,
-            dry: b.dry,
-            wet: b.wet,
-            relief: b.relief,
-            wet_relief: b.wet_relief,
-            water: b.water,
-            has_water: false,
-            has_relief: false,
-            wet_count: 0,
-            dirty: None,
-            changed: None,
-            surface: self.surface.clone(),
-            preserve_alpha: self.preserve_alpha,
-            clip: None,
-        };
-        canvas.has_water = canvas.water.iter().any(|&w| w > 0.0);
-        canvas.has_relief = canvas.relief.iter().any(|&h| h > 0.0);
-        canvas.recount_wet();
-        canvas.mark_dirty(canvas.bounds());
+        let mut canvas = Canvas::holding(width, height, LayerPaint::from_buffers(width, height, &self.read_region(region)));
+        canvas.surface = self.surface.clone();
+        canvas.preserve_alpha = self.preserve_alpha;
+        canvas.paint_replaced();
         canvas
     }
 
     /// Copy everything in `region` out, row by row.
     pub fn read_region(&self, region: Region) -> Buffers {
-        Buffers {
-            dry: read_rows(&self.dry, self.width, region),
-            wet: read_rows(&self.wet, self.width, region),
-            relief: read_rows(&self.relief, self.width, region),
-            wet_relief: read_rows(&self.wet_relief, self.width, region),
-            water: read_rows(&self.water, self.width, region),
-        }
+        self.paint.read_region(region)
     }
 
     /// Like [`Canvas::write_region`], for a temporary preview that will be
@@ -604,15 +667,10 @@ impl Canvas {
     /// Put pixels (as returned by [`Canvas::read_region`]) back into `region`.
     pub fn write_region(&mut self, region: Region, b: &Buffers) {
         // Adjust the wet count for just the pixels being replaced.
-        let before: usize =
-            (region.y0..region.y1).map(|y| self.wet[y * self.width + region.x0..y * self.width + region.x1].iter().filter(|p| p[3] > 0.0).count()).sum();
+        let before = self.wet_pixels_in(region);
         let after = b.wet.iter().filter(|p| p[3] > 0.0).count();
         self.wet_count = self.wet_count - before + after;
-        write_rows(&mut self.dry, self.width, region, &b.dry);
-        write_rows(&mut self.wet, self.width, region, &b.wet);
-        write_rows(&mut self.relief, self.width, region, &b.relief);
-        write_rows(&mut self.wet_relief, self.width, region, &b.wet_relief);
-        write_rows(&mut self.water, self.width, region, &b.water);
+        self.paint.write_region(region, b);
         self.has_relief |= b.relief.iter().any(|&h| h > 0.0);
         self.has_water |= b.water.iter().any(|&w| w > 0.0);
         self.mark_changed(region);
@@ -620,32 +678,13 @@ impl Canvas {
 
     /// Replace every pixel at once (used when loading a file).
     pub fn set_pixels(&mut self, dry: Vec<[f32; 4]>, wet: Option<Vec<[f32; 4]>>) {
-        let n = self.width * self.height;
-        assert_eq!(dry.len(), n, "pixel count must match canvas size");
-        self.dry = dry;
-        self.wet = wet.unwrap_or_else(|| vec![[0.0; 4]; n]);
-        assert_eq!(self.wet.len(), n, "wet pixel count must match canvas size");
+        self.paint.dry = Plane::from_slice(self.width, self.height, &dry);
+        self.paint.wet = match wet {
+            Some(wet) => Plane::from_slice(self.width, self.height, &wet),
+            None => Plane::blank(self.width, self.height),
+        };
         self.recount_wet();
         self.mark_changed(self.bounds());
-    }
-
-    /// Swap the whole layer with `b` (drying, rewetting, clearing, merging,
-    /// transforming, and their undo).
-    pub fn swap_buffers(&mut self, b: &mut Buffers) {
-        assert_eq!(b.dry.len(), self.dry.len());
-        assert_eq!(b.wet.len(), self.wet.len());
-        assert_eq!(b.relief.len(), self.relief.len());
-        assert_eq!(b.wet_relief.len(), self.wet_relief.len());
-        assert_eq!(b.water.len(), self.water.len());
-        std::mem::swap(&mut self.wet_relief, &mut b.wet_relief);
-        std::mem::swap(&mut self.water, &mut b.water);
-        self.has_water = self.water.iter().any(|&w| w > 0.0);
-        std::mem::swap(&mut self.dry, &mut b.dry);
-        std::mem::swap(&mut self.wet, &mut b.wet);
-        std::mem::swap(&mut self.relief, &mut b.relief);
-        self.has_relief = self.relief.iter().any(|&h| h > 0.0);
-        self.recount_wet();
-        self.mark_dirty(self.bounds());
     }
 
     /// The pixels a dab centered at (cx, cy) can touch, clamped to the canvas.
@@ -682,16 +721,13 @@ impl Canvas {
     /// tip texture (wet strokes change these from dab to dab).
     pub fn dab_with(&mut self, cx: f32, cy: f32, brush: &Brush, style: &DabStyle) {
         let Some(region) = self.dab_bounds(cx, cy, brush) else { return };
-        let Region { x0, y0, x1, y1 } = region;
-        let width = self.width;
         // Only consult the paper if this brush feels it.
         let paper = self.surface.clone().filter(|_| brush.grain > 0.0 && style.mode == DabMode::Paint);
         let pixels = DabPixels {
             cx,
             cy,
-            x0,
-            x1,
-            width,
+            region,
+            width: self.width,
             brush,
             style,
             src: premultiply(style.color),
@@ -703,28 +739,37 @@ impl Canvas {
             clip: self.clip.as_deref().map(|c| c.as_slice()),
             preserve_alpha: self.preserve_alpha,
         };
-        // Each row of the dab is painted on its own (no pixel depends on
-        // another), so big dabs spread their rows over all the cores.
-        let rows = y0 * width..y1 * width;
-        let dry = self.dry[rows.clone()].chunks_mut(width);
-        let wet = self.wet[rows.clone()].chunks_mut(width);
-        let relief = self.relief[rows.clone()].chunks_mut(width);
-        let wet_relief = self.wet_relief[rows.clone()].chunks_mut(width);
-        let water = self.water[rows].chunks_mut(width);
+        let access = DabAccess::new(brush, style);
+        let LayerPaint { dry, wet, relief, wet_relief, water } = &mut self.paint;
+        let numbers = dry.tiles_in(region);
+        let corners: Vec<(usize, usize)> = numbers.map(|n| dry.tile_region(n)).map(|r| (r.x0, r.y0)).collect();
+        let slots = dry.slots_in(region).zip(wet.slots_in(region)).zip(relief.slots_in(region)).zip(wet_relief.slots_in(region)).zip(water.slots_in(region));
+        let preserve_alpha = self.preserve_alpha;
+        let bands = corners.into_iter().zip(slots).filter_map(|((left, top), ((((dry, wet), relief), wet_relief), water))| {
+            if preserve_alpha && dry.is_none() && wet.is_none() {
+                return None; // lock transparency: no paint here to work on
+            }
+            let (dry, locked_dry) =
+                if preserve_alpha && access.dry == Access::Leave { (None, dry.as_deref().map(|tile| tile.as_slice())) } else { (access.dry.open(dry), None) };
+            let band = Band {
+                left,
+                top,
+                dry,
+                locked_dry,
+                wet: access.wet.open(wet),
+                relief: access.relief.open(relief),
+                wet_relief: access.wet_relief.open(wet_relief),
+                water: access.water.open(water),
+            };
+            (!band.is_empty()).then_some(band)
+        });
+        // No pixel depends on another, so big dabs spread over all the cores.
         let (wet_change, relief) = if region.width() * region.height() >= PARALLEL_DAB_PIXELS {
             use rayon::prelude::*;
-            let rows = dry.zip(wet).zip(relief).zip(wet_relief).zip(water).enumerate().collect::<Vec<_>>();
-            rows.into_par_iter()
-                .map(|(n, ((((dry, wet), relief), wet_relief), water))| pixels.row(y0 + n, PixelRow { dry, wet, relief, wet_relief, water }))
-                .reduce(|| (0, false), |a, b| (a.0 + b.0, a.1 || b.1))
+            let bands: Vec<Band> = bands.flat_map(Band::split).collect();
+            bands.into_par_iter().map(|band| pixels.band(band)).reduce(|| (0, false), |a, b| (a.0 + b.0, a.1 || b.1))
         } else {
-            dry.zip(wet)
-                .zip(relief)
-                .zip(wet_relief)
-                .zip(water)
-                .enumerate()
-                .map(|(n, ((((dry, wet), relief), wet_relief), water))| pixels.row(y0 + n, PixelRow { dry, wet, relief, wet_relief, water }))
-                .fold((0, false), |a, b| (a.0 + b.0, a.1 || b.1))
+            bands.map(|band| pixels.band(band)).fold((0, false), |a, b| (a.0 + b.0, a.1 || b.1))
         };
         self.has_water |= brush.water > 0.0;
         self.wet_count = self.wet_count.checked_add_signed(wet_change).expect("wet count stays in range");
@@ -734,10 +779,115 @@ impl Canvas {
 }
 
 /// Dabs covering at least this many pixels are painted on all cores (below
-/// it, handing out the rows costs more than it saves).
+/// it, handing out the work costs more than it saves).
 const PARALLEL_DAB_PIXELS: usize = 64 * 64;
 
-/// One canvas row's pixels, in all of its buffers.
+/// What a dab does to one kind of data.
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    /// Nothing: its tiles stay shared, or blank.
+    Leave,
+    /// Only changes what's there: where it's zero it stays zero.
+    Change,
+    /// Can put something where there was nothing.
+    Fill,
+}
+
+impl Access {
+    /// The tile's pixels, if the dab can change any.
+    fn open<T: Sample>(self, slot: &mut plane::Slot<T>) -> Option<&mut [T]> {
+        match self {
+            Access::Leave => None,
+            Access::Change if slot.is_none() => None,
+            _ => Some(plane::writable(slot)),
+        }
+    }
+}
+
+/// Which data a dab works on. Must match what [`DabPixels::row`] does.
+struct DabAccess {
+    dry: Access,
+    wet: Access,
+    relief: Access,
+    wet_relief: Access,
+    water: Access,
+}
+
+impl DabAccess {
+    fn new(brush: &Brush, style: &DabStyle) -> Self {
+        use Access::*;
+        let thick = style.relief.is_some();
+        let water = if brush.water > 0.0 { Fill } else { Leave };
+        match style.mode {
+            DabMode::Erase => {
+                let relief = if brush.lift { Leave } else { Change };
+                DabAccess { dry: Change, wet: Change, relief, wet_relief: relief, water }
+            }
+            DabMode::Paint => DabAccess {
+                dry: if style.wetness == Wetness::Wet { Leave } else { Fill },
+                wet: if style.wetness == Wetness::Wet { Fill } else { Change },
+                relief: if thick { Fill } else { Leave },
+                wet_relief: match (thick, style.wetness) {
+                    (true, _) => Fill,
+                    (false, Wetness::Dry) => Change,
+                    (false, _) => Leave,
+                },
+                water,
+            },
+        }
+    }
+}
+
+/// Rows of one tile, in all of its data. None = the dab leaves it alone, or
+/// it's blank and stays blank.
+struct Band<'a> {
+    /// Where its first pixel is on the canvas.
+    left: usize,
+    top: usize,
+    dry: Option<&'a mut [[f32; 4]]>,
+    /// Dry paint the dab doesn't change but must know about (lock transparency).
+    locked_dry: Option<&'a [[f32; 4]]>,
+    wet: Option<&'a mut [[f32; 4]]>,
+    relief: Option<&'a mut [f32]>,
+    wet_relief: Option<&'a mut [f32]>,
+    water: Option<&'a mut [f32]>,
+}
+
+impl<'a> Band<'a> {
+    fn is_empty(&self) -> bool {
+        self.dry.is_none() && self.wet.is_none() && self.relief.is_none() && self.wet_relief.is_none() && self.water.is_none()
+    }
+
+    /// In smaller parts, to share out over the cores.
+    fn split(self) -> impl Iterator<Item = Band<'a>> {
+        const ROWS: usize = 16;
+        fn parts<T>(data: Option<&mut [T]>) -> impl Iterator<Item = Option<&mut [T]>> {
+            let mut chunks = data.map(|d| d.chunks_mut(ROWS * TILE));
+            (0..TILE / ROWS).map(move |_| chunks.as_mut().and_then(Iterator::next))
+        }
+        let (left, top, locked) = (self.left, self.top, self.locked_dry);
+        parts(self.dry).zip(parts(self.wet)).zip(parts(self.relief)).zip(parts(self.wet_relief)).zip(parts(self.water)).enumerate().map(
+            move |(n, ((((dry, wet), relief), wet_relief), water))| Band {
+                left,
+                top: top + n * ROWS,
+                dry,
+                locked_dry: locked.map(|d| &d[n * ROWS * TILE..(n + 1) * ROWS * TILE]),
+                wet,
+                relief,
+                wet_relief,
+                water,
+            },
+        )
+    }
+
+    fn rows(&self) -> usize {
+        let lengths = [self.dry.as_ref().map(|d| d.len()), self.wet.as_ref().map(|d| d.len())];
+        let more = [&self.relief, &self.wet_relief, &self.water].map(|d| d.as_ref().map(|d| d.len()));
+        lengths.into_iter().chain(more).flatten().next().unwrap_or(0) / TILE
+    }
+}
+
+/// One tile row's pixels, in all of its data.
 struct PixelRow<'a> {
     dry: &'a mut [[f32; 4]],
     wet: &'a mut [[f32; 4]],
@@ -750,8 +900,7 @@ struct PixelRow<'a> {
 struct DabPixels<'a> {
     cx: f32,
     cy: f32,
-    x0: usize,
-    x1: usize,
+    region: Region,
     width: usize,
     brush: &'a Brush,
     style: &'a DabStyle<'a>,
@@ -764,15 +913,46 @@ struct DabPixels<'a> {
 }
 
 impl DabPixels<'_> {
-    /// Paint the dab's part of canvas row `y`. Gives back how many more
-    /// pixels are wet than before, and whether any paint has thickness.
-    fn row(&self, y: usize, row: PixelRow) -> (isize, bool) {
+    /// Paint the dab's part of `band`. Gives back how many more pixels are
+    /// wet than before, and whether any paint has thickness.
+    fn band(&self, mut band: Band) -> (isize, bool) {
+        let y0 = self.region.y0.max(band.top);
+        let y1 = self.region.y1.min(band.top + band.rows());
+        // Stand-ins for the data that's blank and stays blank.
+        let (mut no_dry, mut no_wet) = ([[0.0f32; 4]; TILE], [[0.0f32; 4]; TILE]);
+        let (mut no_relief, mut no_wet_relief, mut no_water) = ([0.0f32; TILE], [0.0f32; TILE], [0.0f32; TILE]);
+        let mut total = (0, false);
+        for y in y0..y1 {
+            let r = (y - band.top) * TILE..(y - band.top + 1) * TILE;
+            if let Some(dry) = band.locked_dry {
+                no_dry.copy_from_slice(&dry[r.clone()]);
+            }
+            let row = PixelRow {
+                dry: band.dry.as_deref_mut().map_or(&mut no_dry[..], |d| &mut d[r.clone()]),
+                wet: band.wet.as_deref_mut().map_or(&mut no_wet[..], |d| &mut d[r.clone()]),
+                relief: band.relief.as_deref_mut().map_or(&mut no_relief[..], |d| &mut d[r.clone()]),
+                wet_relief: band.wet_relief.as_deref_mut().map_or(&mut no_wet_relief[..], |d| &mut d[r.clone()]),
+                water: band.water.as_deref_mut().map_or(&mut no_water[..], |d| &mut d[r.clone()]),
+            };
+            let (wet_change, relief) = self.row(y, band.left, row);
+            total = (total.0 + wet_change, total.1 || relief);
+        }
+        debug_assert!(band.locked_dry.is_some() || no_dry == [[0.0; 4]; TILE], "DabAccess::dry is wrong");
+        debug_assert!(no_wet == [[0.0; 4]; TILE], "DabAccess::wet is wrong");
+        debug_assert!([no_relief, no_wet_relief, no_water] == [[0.0; TILE]; 3], "DabAccess is wrong");
+        total
+    }
+
+    /// Paint the dab's part of canvas row `y` in one tile, which starts at `left`.
+    fn row(&self, y: usize, left: usize, row: PixelRow) -> (isize, bool) {
         let PixelRow { dry, wet, relief, wet_relief, water } = row;
         let (brush, style) = (self.brush, self.style);
         let (cx, cy) = (self.cx, self.cy);
         let (band_sin, band_cos) = self.turn;
         let (mut wet_change, mut any_relief) = (0isize, false);
-        for x in self.x0..self.x1 {
+        for x in self.region.x0.max(left)..self.region.x1.min(left + TILE) {
+            // (`i` is the pixel within this tile row.)
+            let i = x - left;
             // Offset from the dab center to this pixel's center.
             let dx = x as f32 + 0.5 - cx;
             let dy = y as f32 + 0.5 - cy;
@@ -789,9 +969,9 @@ impl DabPixels<'_> {
                 let wets = if brush.loading > 0.0 { coverage } else { brush.coverage_turned(self.turn, dx, dy) };
                 let mut w = brush.water * wets.min(1.0) * clip;
                 if self.preserve_alpha {
-                    w *= over(wet[x], dry[x])[3];
+                    w *= over(wet[i], dry[i])[3];
                 }
-                water[x] = water[x].max(w);
+                water[i] = water[i].max(w);
             }
             if coverage <= 0.0 {
                 continue;
@@ -814,8 +994,6 @@ impl DabPixels<'_> {
                 }
                 None => (coverage * style.opacity).clamp(0.0, 1.0),
             };
-            // (`i` is the pixel within this row's buffers.)
-            let i = x;
             if self.preserve_alpha {
                 // Lock transparency: no erasing, and paint only as much as
                 // there's already paint here.
@@ -948,11 +1126,11 @@ impl Canvas {
         let mut sum = [0.0_f32; 4];
         let mut weight = 0.0;
         for y in y0..y1 {
-            for x in x0..x1 {
+            let pixels = self.paint.wet.row(y, x0, x1).flatten().zip(self.paint.dry.row(y, x0, x1).flatten());
+            for (x, (wet, dry)) in (x0..x1).zip(pixels) {
                 let w = brush.coverage(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
                 if w > 0.0 {
-                    let i = y * self.width + x;
-                    let p = if include_dry { self.combined(i) } else { self.wet[i] };
+                    let p = if include_dry { over(*wet, *dry) } else { *wet };
                     for c in 0..4 {
                         sum[c] += p[c] * w;
                     }
@@ -975,7 +1153,7 @@ impl Canvas {
             for x in (x0..x1).step_by(step) {
                 let w = brush.coverage(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
                 if w > 0.0 {
-                    sum += self.wet_relief[y * self.width + x] * w;
+                    sum += self.paint.wet_relief.at(x, y) * w;
                     weight += w;
                 }
             }
@@ -999,8 +1177,7 @@ impl Canvas {
                 if w <= 0.0 {
                     continue;
                 }
-                let i = y * self.width + x;
-                let p = if include_dry { self.combined(i) } else { self.wet[i] };
+                let p = if include_dry { self.combined_at(x, y) } else { self.paint.wet.at(x, y) };
                 weight_sum += w;
                 alpha_sum += p[3] * w;
                 if p[3] > 0.01 {
@@ -1034,23 +1211,6 @@ fn soft_ceiling(before: f32, after: f32) -> f32 {
         return before.max(base);
     }
     base + room * (1.0 - (-(after - base) / (MAX_RELIEF - KNEE)).exp())
-}
-
-pub(crate) fn read_rows<T: Copy>(buffer: &[T], width: usize, region: Region) -> Vec<T> {
-    let mut out = Vec::with_capacity(region.width() * region.height());
-    for y in region.y0..region.y1 {
-        let row = y * width;
-        out.extend_from_slice(&buffer[row + region.x0..row + region.x1]);
-    }
-    out
-}
-
-fn write_rows<T: Copy>(buffer: &mut [T], width: usize, region: Region, data: &[T]) {
-    let w = region.width();
-    for (i, y) in (region.y0..region.y1).enumerate() {
-        let row = y * width;
-        buffer[row + region.x0..row + region.x1].copy_from_slice(&data[i * w..(i + 1) * w]);
-    }
 }
 
 /// Put `paint` (premultiplied) onto wet paint `dst`. With a pigment, where the

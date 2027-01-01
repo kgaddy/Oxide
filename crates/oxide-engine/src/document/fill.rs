@@ -50,14 +50,14 @@ impl Document {
         // canvas weave and impasto highlights don't break the area up.
         let plan = self.plan();
         let base = premultiply(Color { a: 1.0, ..self.paper });
-        let seed = self.stack(&plan, sy * w + sx, base).0;
+        let seed = self.stack(&plan, sx, sy, base).0;
         let tolerance = tolerance.clamp(0.0, 1.0) + 1e-4;
         // Which pixels could be filled, worked out once for the whole
         // painting on all cores (the flood below then only reads this).
         let fillable: Vec<bool> = (0..w * h)
             .into_par_iter()
             .map(|i| {
-                let c = self.stack(&plan, i, base).0;
+                let c = self.stack(&plan, i % w, i / w, base).0;
                 (0..3).all(|k| (c[k] - seed[k]).abs() <= tolerance) && inside(i)
             })
             .collect();

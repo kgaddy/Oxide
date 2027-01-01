@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::{Canvas, Color, Document, Layer, PaperSettings};
+use crate::canvas::TILE;
+use crate::{Canvas, Color, Document, Layer, LayerPaint, PaperSettings, Plane, Region, Sample};
 
 const MIMETYPE: &str = "application/x-oxide";
 const FORMAT_VERSION: u32 = 1;
@@ -183,9 +184,9 @@ impl Document {
                     pixels: format!("layers/{i}.f32"),
                     // Only store wetness for layers that have wet paint.
                     wet_pixels: layer.canvas.has_wet_paint().then(|| format!("layers/{i}.wet.f32")),
-                    relief: layer.canvas.relief().iter().any(|&h| h > 0.0).then(|| format!("layers/{i}.relief.f32")),
-                    wet_relief: layer.canvas.wet_relief().iter().any(|&h| h > 0.0).then(|| format!("layers/{i}.wet-relief.f32")),
-                    water: layer.canvas.water().iter().any(|&w| w > 0.0).then(|| format!("layers/{i}.water.f32")),
+                    relief: layer.canvas.relief().any(|&h| h > 0.0).then(|| format!("layers/{i}.relief.f32")),
+                    wet_relief: layer.canvas.wet_relief().any(|&h| h > 0.0).then(|| format!("layers/{i}.wet-relief.f32")),
+                    water: layer.canvas.water().any(|&w| w > 0.0).then(|| format!("layers/{i}.water.f32")),
                     locked: layer.locked,
                     lock_transparency: layer.lock_transparency(),
                     tracing: layer.tracing,
@@ -203,19 +204,21 @@ impl Document {
 
         for (info, layer) in manifest.layers.iter().zip(self.layers()) {
             zip.start_file(info.pixels.as_str(), deflated)?;
-            zip.write_all(&pixels_to_bytes(layer.canvas.dry_pixels()))?;
+            write_plane(&mut zip, layer.canvas.dry_pixels())?;
             if let Some(path) = &info.wet_pixels {
                 zip.start_file(path.as_str(), deflated)?;
-                zip.write_all(&pixels_to_bytes(layer.canvas.wet_pixels()))?;
+                write_plane(&mut zip, layer.canvas.wet_pixels())?;
             }
-            let mask: &[f32] = layer.mask.as_ref().map_or(&[], |m| m.data.as_slice());
-            let layer_files =
-                [(&info.relief, layer.canvas.relief()), (&info.wet_relief, layer.canvas.wet_relief()), (&info.water, layer.canvas.water()), (&info.mask, mask)];
-            for (path, values) in layer_files {
+            let numbers = [(&info.relief, layer.canvas.relief()), (&info.wet_relief, layer.canvas.wet_relief()), (&info.water, layer.canvas.water())];
+            for (path, values) in numbers {
                 if let Some(path) = path {
                     zip.start_file(path.as_str(), deflated)?;
-                    zip.write_all(&values.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>())?;
+                    write_plane(&mut zip, values)?;
                 }
+            }
+            if let (Some(path), Some(mask)) = (&info.mask, &layer.mask) {
+                zip.start_file(path.as_str(), deflated)?;
+                zip.write_all(&mask.data.iter().flat_map(|m| m.to_le_bytes()).collect::<Vec<u8>>())?;
             }
         }
 
@@ -257,27 +260,26 @@ impl Document {
             return Err(FileError::Invalid("no layers or zero size".into()));
         }
 
-        let pixel_count = manifest.width * manifest.height;
+        let (width, height) = (manifest.width, manifest.height);
+        let pixel_count = width * height;
         let mut layers = Vec::with_capacity(manifest.layers.len());
         for info in &manifest.layers {
-            let dry = read_pixels(&mut zip, &info.pixels, pixel_count, &info.name)?;
-            let wet = match &info.wet_pixels {
-                Some(path) => Some(read_pixels(&mut zip, path, pixel_count, &info.name)?),
-                None => None,
-            };
-            let mut canvas = Canvas::new(manifest.width, manifest.height, Color::TRANSPARENT);
-            canvas.set_pixels(dry, wet);
+            let mut paint = LayerPaint::blank(width, height);
+            paint.dry = read_plane(&mut zip, &info.pixels, width, height, &info.name)?;
+            if let Some(path) = &info.wet_pixels {
+                paint.wet = read_plane(&mut zip, path, width, height, &info.name)?;
+            }
             if let Some(path) = &info.relief {
-                let relief = read_floats(&mut zip, path, pixel_count, &info.name)?;
-                let wet_relief = match &info.wet_relief {
-                    Some(path) => Some(read_floats(&mut zip, path, pixel_count, &info.name)?),
-                    None => None,
-                };
-                canvas.set_relief(relief, wet_relief);
+                paint.relief = read_plane(&mut zip, path, width, height, &info.name)?;
+                if let Some(path) = &info.wet_relief {
+                    paint.wet_relief = read_plane(&mut zip, path, width, height, &info.name)?;
+                }
             }
             if let Some(path) = &info.water {
-                canvas.set_water(Some(read_floats(&mut zip, path, pixel_count, &info.name)?));
+                paint.water = read_plane(&mut zip, path, width, height, &info.name)?;
             }
+            let mut canvas = Canvas::new(width, height, Color::TRANSPARENT);
+            canvas.replace_paint(paint);
             canvas.take_changed();
             canvas.set_preserve_alpha(info.lock_transparency);
             layers.push(Layer {
@@ -325,35 +327,47 @@ fn default_dpi() -> f32 {
     crate::document::DEFAULT_DPI
 }
 
-fn pixels_to_bytes(pixels: &[[f32; 4]]) -> Vec<u8> {
-    pixels.iter().flatten().flat_map(|channel| channel.to_le_bytes()).collect()
+/// Write every pixel, a strip at a time (so it never needs a copy of a whole layer).
+fn write_plane<W: Write, T: Sample>(out: &mut W, plane: &Plane<T>) -> std::io::Result<()> {
+    let (width, height) = plane.size();
+    let mut bytes = Vec::with_capacity(width * TILE * T::BYTES);
+    for top in (0..height).step_by(TILE) {
+        bytes.clear();
+        for y in top..(top + TILE).min(height) {
+            plane.row(y, 0, width).flatten().for_each(|v| v.put_bytes(&mut bytes));
+        }
+        out.write_all(&bytes)?;
+    }
+    Ok(())
 }
 
-/// One little-endian f32 per pixel (paint thickness maps).
+/// Read what [`write_plane`] wrote, a strip at a time.
+fn read_plane<R: Read + Seek, T: Sample>(zip: &mut ZipArchive<R>, path: &str, width: usize, height: usize, layer_name: &str) -> Result<Plane<T>, FileError> {
+    let wrong_size = || FileError::Invalid(format!("layer \"{layer_name}\" has the wrong size"));
+    let mut entry = zip.by_name(path)?;
+    let mut plane = Plane::blank(width, height);
+    let mut bytes = Vec::new();
+    for top in (0..height).step_by(TILE) {
+        let strip = Region::new(0, top, width, (top + TILE).min(height));
+        bytes.resize(width * strip.height() * T::BYTES, 0);
+        entry.read_exact(&mut bytes).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { wrong_size() } else { e.into() })?;
+        let values: Vec<T> = bytes.chunks_exact(T::BYTES).map(T::from_bytes).collect();
+        plane.write_region(strip, &values);
+    }
+    if entry.read(&mut [0])? > 0 {
+        return Err(wrong_size());
+    }
+    Ok(plane)
+}
+
+/// One little-endian f32 per pixel (layer masks).
 fn read_floats<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str, pixel_count: usize, layer_name: &str) -> Result<Vec<f32>, FileError> {
     let mut bytes = Vec::with_capacity(pixel_count * 4);
     zip.by_name(path)?.read_to_end(&mut bytes)?;
     if bytes.len() != pixel_count * 4 {
-        return Err(FileError::Invalid(format!("layer \"{layer_name}\" has the wrong relief size")));
+        return Err(FileError::Invalid(format!("layer \"{layer_name}\" has the wrong mask size")));
     }
     Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
-}
-
-fn read_pixels<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str, pixel_count: usize, layer_name: &str) -> Result<Vec<[f32; 4]>, FileError> {
-    let mut bytes = Vec::with_capacity(pixel_count * 16);
-    zip.by_name(path)?.read_to_end(&mut bytes)?;
-    if bytes.len() != pixel_count * 16 {
-        return Err(FileError::Invalid(format!("layer \"{layer_name}\" has the wrong size")));
-    }
-    Ok(bytes
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .map(|px| {
-            let channel = |i: usize| f32::from_le_bytes([px[i], px[i + 1], px[i + 2], px[i + 3]]);
-            [channel(0), channel(4), channel(8), channel(12)]
-        })
-        .collect())
 }
 
 #[cfg(test)]
@@ -482,5 +496,23 @@ mod tests {
     fn rejects_files_that_are_not_oxide() {
         let result = Document::load(Cursor::new(b"definitely not a zip".to_vec()));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_layer_of_the_wrong_size_is_refused() {
+        // Two different heights: one file's pixels are too few, the other's too many.
+        for (rows, name) in [(9, "too short"), (11, "too long")] {
+            let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            write_plane(
+                &mut {
+                    zip.start_file("a", SimpleFileOptions::default()).unwrap();
+                    &mut zip
+                },
+                &Plane::filled(20, rows, 0.5f32),
+            )
+            .unwrap();
+            let mut zip = ZipArchive::new(zip.finish().unwrap()).unwrap();
+            assert!(matches!(read_plane::<_, f32>(&mut zip, "a", 20, 10, "L"), Err(FileError::Invalid(_))), "{name}");
+        }
     }
 }

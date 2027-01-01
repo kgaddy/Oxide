@@ -271,13 +271,13 @@ impl OxideApp {
     /// Paint the script at `path` onto a new layer above the current one.
     pub(super) fn import_script_file(&mut self, path: &Path) {
         let (w, h) = (self.document.width(), self.document.height());
-        let mut painted = match oxide_commands::script_layer::paint_script(path, w, h) {
+        let painted = match oxide_commands::script_layer::paint_script(path, w, h) {
             Ok(painted) => painted,
             Err(e) => return self.error(e),
         };
         let name = path.file_stem().map_or("Script".into(), |s| s.to_string_lossy().into_owned());
         let mut layer = self.document.new_layer(&name);
-        layer.canvas.swap_buffers(&mut painted.buffers);
+        layer.canvas.replace_paint(oxide_engine::LayerPaint::from_buffers(w, h, &painted.buffers));
         self.document.insert_layer(layer);
         self.document.seal_history();
         self.with_recorder(|r, _, doc| {

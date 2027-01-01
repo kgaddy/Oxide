@@ -10,20 +10,19 @@ use std::collections::VecDeque;
 
 use crate::{Color, Layer, PaperSettings, Region};
 
-pub(crate) use crate::canvas::Buffers;
+use crate::canvas::PaintChange;
 
 pub(crate) enum Edit {
-    /// Pixels (dry and wet) in one layer changed: a stroke, an erase, ...
-    Pixels {
+    /// Paint on one layer changed: a stroke, a paste, ... Holds the *other*
+    /// paint where it differs; flipping swaps it.
+    Tiles {
         layer: usize,
-        region: Region,
-        before: Buffers,
-        after: Buffers,
+        change: PaintChange,
     },
-    /// Whole layers' dry/wet buffers were replaced (Dry layer / Dry all / Rewet).
-    /// Holds the *other* buffers for each layer; flipping swaps them.
+    /// Whole layers' paint was replaced (Dry layer / Dry all / Rewet / Merge).
+    /// Holds the *other* paint for each layer; flipping swaps it.
     Wetness {
-        layers: Vec<(usize, Buffers)>,
+        layers: Vec<(usize, PaintChange)>,
         label: &'static str,
     },
     /// A layer was inserted at `index`.
@@ -33,7 +32,7 @@ pub(crate) enum Edit {
     /// A layer was removed from `index`; we keep it so it can come back.
     RemoveLayer {
         index: usize,
-        layer: Layer,
+        layer: Box<Layer>,
     },
     /// The layer at `from` was taken out and put back in at `to` (the
     /// layers in between shift by one).
@@ -139,25 +138,22 @@ pub struct LayerFlagSet {
 impl Edit {
     /// Rough memory use, so old history can be dropped when it gets large.
     fn bytes(&self) -> usize {
-        const PIXEL: usize = std::mem::size_of::<[f32; 4]>();
         match self {
-            Edit::Pixels { before, after, .. } => before.bytes() + after.bytes(),
+            Edit::Tiles { change, .. } => change.bytes(),
             Edit::Wetness { layers, .. } => layers.iter().map(|(_, b)| b.bytes()).sum(),
             Edit::Batch { edits, .. } => edits.iter().map(Edit::bytes).sum(),
             Edit::Selection { before, after, .. } => (before.as_ref().map_or(0, Vec::len) + after.as_ref().map_or(0, Vec::len)) * 4,
             Edit::LayerMask { other, .. } => other.as_ref().map_or(0, |m| m.data.len() * 4),
             Edit::MaskPixels { before, after, .. } => (before.len() + after.len()) * 4,
-            Edit::RemoveLayer { layer, .. } => layer.canvas.dry_pixels().len() * (2 * PIXEL + 4),
-            Edit::Resize { layers, .. } => {
-                layers.iter().map(|l| l.canvas.dry_pixels().len() * (2 * PIXEL + 12) + l.mask.as_ref().map_or(0, |m| m.data.len() * 4)).sum()
-            }
+            Edit::RemoveLayer { layer, .. } => layer_bytes(layer),
+            Edit::Resize { layers, .. } => layers.iter().map(layer_bytes).sum(),
             _ => 64,
         }
     }
 
     pub(crate) fn description(&self) -> &'static str {
         match self {
-            Edit::Pixels { .. } => "Paint",
+            Edit::Tiles { .. } => "Paint",
             Edit::Wetness { label, .. } => label,
             Edit::AddLayer { .. } => "New layer",
             Edit::RemoveLayer { .. } => "Delete layer",
@@ -181,30 +177,45 @@ impl Edit {
     }
 }
 
+fn layer_bytes(layer: &Layer) -> usize {
+    layer.canvas.bytes() + layer.mask.as_ref().map_or(0, |m| m.data.len() * 4)
+}
+
 struct Entry {
     /// Identifies the document state *after* this edit, so we can tell
     /// whether the document matches what was last saved.
     id: u64,
     edit: Edit,
+    /// The memory `edit` takes.
+    bytes: usize,
+}
+
+impl Entry {
+    fn new(id: u64, edit: Edit) -> Self {
+        Entry { id, bytes: edit.bytes(), edit }
+    }
 }
 
 pub(crate) struct History {
     undo: VecDeque<Entry>,
     redo: Vec<Entry>,
     next_id: u64,
-    bytes: usize,
+    /// The state before the oldest step still in `undo`.
+    first_id: u64,
+    /// The most memory `undo` and `redo` may take together.
+    limit: usize,
     /// While true, small repeated edits (dragging an opacity slider) merge
     /// into one undo step. Sealed when the mouse button is released.
     open: bool,
 }
 
-/// Keep at most this much history (oldest steps are dropped first).
-const MAX_BYTES: usize = 1 << 30; // 1 GiB
+/// How much history to keep, unless [`History::set_limit`] says otherwise.
+const DEFAULT_LIMIT: usize = 1 << 30; // 1 GiB
 const MAX_STEPS: usize = 200;
 
 impl History {
     pub(crate) fn new() -> Self {
-        History { undo: VecDeque::new(), redo: Vec::new(), next_id: 1, bytes: 0, open: false }
+        History { undo: VecDeque::new(), redo: Vec::new(), next_id: 1, first_id: 0, limit: DEFAULT_LIMIT, open: false }
     }
 
     /// Record a new edit. Clears the redo stack (you can't redo after
@@ -214,15 +225,30 @@ impl History {
         if self.open && self.try_merge(&edit) {
             return;
         }
-        self.bytes += edit.bytes();
         let id = self.next_id;
         self.next_id += 1;
-        self.undo.push_back(Entry { id, edit });
+        self.undo.push_back(Entry::new(id, edit));
         self.open = true;
-        while self.undo.len() > MAX_STEPS || (self.bytes > MAX_BYTES && self.undo.len() > 1) {
-            if let Some(old) = self.undo.pop_front() {
-                self.bytes -= old.edit.bytes();
-            }
+        self.trim();
+    }
+
+    pub(crate) fn set_limit(&mut self, bytes: usize) {
+        self.limit = bytes;
+        self.trim();
+    }
+
+    /// Drop steps until the rest fits: the oldest undo steps first, then the
+    /// redo steps furthest away. The nearest step each way always stays.
+    fn trim(&mut self) {
+        // (At most a few hundred steps, so adding them up is instant.)
+        let mut bytes: usize = self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum();
+        while self.undo.len() > MAX_STEPS || (bytes > self.limit && self.undo.len() > 1) {
+            let Some(old) = self.undo.pop_front() else { break };
+            bytes -= old.bytes;
+            self.first_id = old.id;
+        }
+        while bytes > self.limit && self.redo.len() > 1 {
+            bytes -= self.redo.remove(0).bytes;
         }
     }
 
@@ -260,7 +286,6 @@ impl History {
     pub(crate) fn pop_undo(&mut self) -> Option<(u64, Edit)> {
         self.open = false;
         let entry = self.undo.pop_back()?;
-        self.bytes -= entry.edit.bytes();
         Some((entry.id, entry.edit))
     }
 
@@ -271,12 +296,13 @@ impl History {
     }
 
     pub(crate) fn push_undo(&mut self, id: u64, edit: Edit) {
-        self.bytes += edit.bytes();
-        self.undo.push_back(Entry { id, edit });
+        self.undo.push_back(Entry::new(id, edit));
+        self.trim();
     }
 
     pub(crate) fn push_redo(&mut self, id: u64, edit: Edit) {
-        self.redo.push(Entry { id, edit });
+        self.redo.push(Entry::new(id, edit));
+        self.trim();
     }
 
     /// Rename the most recent step (e.g. an AddLayer that was really a Duplicate).
@@ -286,7 +312,7 @@ impl History {
                 Edit::Batch { edits, .. } => Edit::Batch { edits, label },
                 other => Edit::Batch { edits: vec![other], label },
             };
-            self.undo.push_back(Entry { id: entry.id, edit });
+            self.undo.push_back(Entry { id: entry.id, edit, bytes: entry.bytes });
         }
     }
 
@@ -300,6 +326,6 @@ impl History {
 
     /// An id for the current state: equal ids mean "same document contents".
     pub(crate) fn state_id(&self) -> u64 {
-        self.undo.back().map_or(0, |e| e.id)
+        self.undo.back().map_or(self.first_id, |e| e.id)
     }
 }
