@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use eframe::egui;
 pub use oxide_commands::presets::MY_BRUSHES;
-use oxide_commands::presets::{BrushPreset, brushes_dir, builtin_presets, file_stem, load_saved};
-use oxide_engine::{Brush, Color, DabMode, Document, Stroke};
+use oxide_commands::presets::{BrushPreset, brushes_dir, builtin_presets, file_stem, load_saved, preview_rgba};
+use oxide_engine::{Brush, Color};
 
 use crate::app::PAPER;
 use crate::tools::{BrushShape, Tool, ToolState};
@@ -138,29 +138,9 @@ impl PresetLibrary {
     }
 }
 
-/// Paint a little S-curve with a brush using the real engine, so the UI
-/// shows what the brush actually does.
+/// [`preview_rgba`] as an egui image.
 pub fn render_preview(brush: &Brush, width: usize, height: usize) -> egui::ColorImage {
-    let mut doc = Document::new(width, height, PAPER);
-    let mut brush = brush.clone();
-    // Big brushes would fill the whole preview; cap their size.
-    brush.radius = brush.radius.min(height as f32 * 0.3);
-    let (w, h) = (width as f32, height as f32);
-    let margin = brush.radius + 2.0;
-    let point = |t: f32| {
-        let x = margin + t * (w - 2.0 * margin);
-        let y = h / 2.0 + (t * std::f32::consts::TAU).sin() * h * 0.22;
-        (x, y)
-    };
-    let canvas = doc.active_canvas();
-    let (x, y) = point(0.0);
-    let mut stroke = Stroke::begin(canvas, &brush, DabMode::Paint, x, y);
-    for i in 1..=80 {
-        let (x, y) = point(i as f32 / 80.0);
-        stroke.line_to(canvas, &brush, x, y);
-    }
-    stroke.finish(canvas, &brush);
-    egui::ColorImage::from_rgba_unmultiplied([width, height], &doc.composite_rgba8(doc.bounds()))
+    egui::ColorImage::from_rgba_unmultiplied([width, height], &preview_rgba(brush, PAPER, width, height))
 }
 
 /// A preset thumbnail: the shape with plain dark ink, independent of medium.

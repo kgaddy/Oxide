@@ -279,6 +279,25 @@ impl Canvas {
         Some(self.paint.change_since(&before, region))
     }
 
+    /// A copy for [`crate::Document::snapshot`]: the same paint, not being painted on.
+    pub(crate) fn snapshot(&self) -> Canvas {
+        Canvas { before: None, clip: None, ..self.clone() }
+    }
+
+    /// Put everything back as it was when the backup started, and stop remembering.
+    pub(crate) fn restore_backup(&mut self) {
+        let changed = self.take_changed();
+        if let Some(before) = self.before.take() {
+            self.paint = before;
+            self.has_water = self.paint.water.any(|&w| w > 0.0);
+            self.has_relief = self.paint.relief.any(|&h| h > 0.0);
+            self.recount_wet();
+            if let Some(region) = changed {
+                self.mark_dirty(region);
+            }
+        }
+    }
+
     /// Like [`Canvas::read_region`], but as it was when the backup started.
     pub(crate) fn read_region_before(&self, region: Region) -> Buffers {
         self.before.as_ref().unwrap_or(&self.paint).read_region(region)

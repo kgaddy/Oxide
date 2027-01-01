@@ -11,7 +11,6 @@ mod pen;
 mod presets;
 mod quick_panel;
 mod settings;
-mod smoothing;
 mod theme;
 mod tiles;
 

@@ -123,11 +123,9 @@ impl OxideApp {
         if let Some(r) = &mut self.recorder {
             r.document_replaced(&self.document, path.as_deref());
         }
-        self.stroke = None;
+        self.painter.forget(); // (its stroke belonged to the old document)
         self.line_drag = None;
         self.last_stroke_end = None;
-        self.stroke_preview = None; // (it belonged to the old document)
-        self.water_preview = None;
         self.saved_state = self.document.state_id();
         self.saved_reference = self.document.reference.clone();
         self.mixing_palette.reset_view();

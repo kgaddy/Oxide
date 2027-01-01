@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use oxide_engine::{Bristles, ColorNoise, Rotation, TaperEnds, Tip};
+use oxide_engine::{Bristles, Brush, Color, ColorNoise, DabMode, Document, Rotation, Stroke, TaperEnds, Tip};
 use serde::{Deserialize, Serialize};
 
 use crate::tools::BrushShape;
@@ -292,6 +292,31 @@ fn builtin_list() -> Vec<BrushPreset> {
         textured(builtin("Rag", 32.0, 0.7, 0.35, 1.0, 0.0), Tip::Rag, 1.0, 0.2, 0.1),
         textured(builtin("Speckle", 22.0, 0.7, 0.5, 1.0, 0.0), Tip::Speckle, 1.0, 0.3, 0.3),
     ]
+}
+
+/// Paint a little S-curve on `paper` with a brush, using the real engine, so a
+/// brush list shows what each brush actually does. RGBA8, row by row.
+pub fn preview_rgba(brush: &Brush, paper: Color, width: usize, height: usize) -> Vec<u8> {
+    let mut doc = Document::new(width, height, paper);
+    let mut brush = brush.clone();
+    // Big brushes would fill the whole preview; cap their size.
+    brush.radius = brush.radius.min(height as f32 * 0.3);
+    let (w, h) = (width as f32, height as f32);
+    let margin = brush.radius + 2.0;
+    let point = |t: f32| {
+        let x = margin + t * (w - 2.0 * margin);
+        let y = h / 2.0 + (t * std::f32::consts::TAU).sin() * h * 0.22;
+        (x, y)
+    };
+    let canvas = doc.active_canvas();
+    let (x, y) = point(0.0);
+    let mut stroke = Stroke::begin(canvas, &brush, DabMode::Paint, x, y);
+    for i in 1..=80 {
+        let (x, y) = point(i as f32 / 80.0);
+        stroke.line_to(canvas, &brush, x, y);
+    }
+    stroke.finish(canvas, &brush);
+    doc.composite_rgba8(doc.bounds())
 }
 
 pub fn brushes_dir() -> Option<PathBuf> {

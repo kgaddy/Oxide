@@ -227,6 +227,26 @@ impl Document {
         }
     }
 
+    /// A copy of the painting as it is now, to save in the background while
+    /// painting goes on. It's quick and takes little memory: paint is shared
+    /// until one of the two changes. It has no undo history or selection.
+    pub fn snapshot(&self) -> Document {
+        Document {
+            layers: self.layers.iter().map(|l| Layer { canvas: l.canvas.snapshot(), ..l.clone() }).collect(),
+            history: History::new(),
+            stroke_layer: None,
+            transforming: None,
+            surface: self.surface.clone(),
+            palette: self.palette.as_ref().map(|p| Box::new(p.snapshot())),
+            notes: self.notes.clone(),
+            reference: self.reference.clone(),
+            groups: self.groups.clone(),
+            mask_stroke: None,
+            selection: None,
+            ..*self
+        }
+    }
+
     /// Print resolution (dots per inch).
     pub fn dpi(&self) -> f32 {
         self.dpi
@@ -315,6 +335,15 @@ impl Document {
         let changed = canvas.take_changed();
         if let Some(change) = canvas.take_backup(changed).filter(|c| !c.is_empty()) {
             self.record_alone(Edit::Tiles { layer, change });
+        }
+    }
+
+    /// Call instead of [`Document::end_stroke`] to take the stroke back, as if
+    /// it never started. Undo and redo stay as they were.
+    pub fn cancel_stroke(&mut self) {
+        if let Some(layer) = self.stroke_layer.take().and_then(|i| self.layers.get_mut(i)) {
+            layer.canvas.set_clip(None);
+            layer.canvas.restore_backup();
         }
     }
 

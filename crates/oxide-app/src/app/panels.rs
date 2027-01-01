@@ -402,18 +402,18 @@ impl OxideApp {
     pub(super) fn dirty_brush_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui
-                .checkbox(&mut self.dirty_brush, "Dirty brush")
+                .checkbox(&mut self.painter.dirty_brush, "Dirty brush")
                 .on_hover_text("Start the next stroke with the paint left on the brush; it cleans up as you paint")
                 .changed()
-                && !self.dirty_brush
+                && !self.painter.dirty_brush
             {
-                self.carried_color = None;
+                self.painter.carried = None;
             }
-            if let Some(carried) = self.carried_color {
+            if let Some(carried) = self.painter.carried {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 ui.painter().rect_filled(rect, 2.0, to_color32(carried));
                 if ui.button("Clean").on_hover_text("Wipe the brush: back to the chosen color").clicked() {
-                    self.carried_color = None;
+                    self.painter.carried = None;
                 }
             }
         });

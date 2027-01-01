@@ -25,6 +25,7 @@ pub struct Bench {
     frame: u32,
     angle: f32,
     stroke: Option<Stroke>,
+    preview: Option<oxide_engine::Preview>,
     cpu: Vec<f32>,
     dt: Vec<f32>,
     paint: Vec<f32>,
@@ -89,7 +90,7 @@ impl OxideApp {
         let started = Instant::now();
         // (The same steps as real painting, preview included.)
         let canvas = self.document.active_canvas();
-        if let Some(preview) = self.stroke_preview.take() {
+        if let Some(preview) = b.preview.take() {
             preview.restore(canvas);
         }
         match &mut b.stroke {
@@ -97,12 +98,12 @@ impl OxideApp {
                 self.document.begin_stroke();
                 let canvas = self.document.active_canvas();
                 let stroke = Stroke::begin_at(canvas, &brush, DabMode::Paint, point, None);
-                self.stroke_preview = stroke.preview(canvas, &brush);
+                b.preview = stroke.preview(canvas, &brush);
                 b.stroke = Some(stroke);
             }
             Some(stroke) => {
                 stroke.line_to_point(canvas, &brush, point);
-                self.stroke_preview = stroke.preview(canvas, &brush);
+                b.preview = stroke.preview(canvas, &brush);
             }
         }
         if b.frame > WARMUP {
@@ -114,7 +115,7 @@ impl OxideApp {
         b.frame += 1;
         if b.frame >= WARMUP + FRAMES {
             if let Some(mut stroke) = b.stroke.take() {
-                if let Some(preview) = self.stroke_preview.take() {
+                if let Some(preview) = b.preview.take() {
                     preview.restore(self.document.active_canvas());
                 }
                 stroke.finish(self.document.active_canvas(), &brush);

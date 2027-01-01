@@ -2,7 +2,8 @@
 //! into painting, picking, panning, and zooming.
 
 use eframe::egui::{self, Color32, PointerButton, Rect, Sense, Stroke as LineStroke, Vec2};
-use oxide_engine::{Brush, DabMode, Stroke, StrokePoint};
+use oxide_commands::painter::{Holding, Smoothing};
+use oxide_engine::{Brush, StrokePoint};
 
 use super::{OxideApp, View};
 
@@ -85,7 +86,7 @@ impl OxideApp {
         let transforming = self.transform.is_some() || self.crop.is_some();
         if command_down
             && primary_down
-            && self.stroke.is_none()
+            && !self.painter.is_painting()
             && self.tool.paints()
             && !transforming
             && let Some(pos) = response.interact_pointer_pos()
@@ -160,9 +161,8 @@ impl OxideApp {
                     _ if !blocked && self.wants_line(ui) => self.line_drag_to(ui, point, pos),
                     _ if !blocked => {
                         let erasing = self.state().erases(self.tool);
-                        let mode = if erasing { DabMode::Erase } else { DabMode::Paint };
                         // Tracing: each stroke takes its color from the reference photo where it starts.
-                        if self.stroke.is_none()
+                        if !self.painter.is_painting()
                             && self.tool.paints()
                             && !erasing
                             && let Some(c) = self.document.tracing_color(p.x, p.y)
@@ -170,47 +170,30 @@ impl OxideApp {
                             self.set_color(c);
                         }
                         let brush = self.stroke_brush();
-                        // Watercolor's settled preview comes off first (it went on last).
-                        self.drop_water_preview();
-                        match &mut self.stroke {
-                            None => {
-                                let point = self.stabilizer.start(point);
-                                self.with_recorder(|r, hand, doc| {
-                                    r.begin_stroke(hand, doc, None);
-                                    r.point(point);
-                                });
-                                self.document.begin_stroke();
-                                let tip = self.dirty_tip();
-                                let canvas = self.document.active_canvas();
-                                let stroke = Stroke::begin_at(canvas, &brush, mode, point, tip);
-                                self.stroke_preview = stroke.preview(canvas, &brush);
-                                self.stroke = Some(stroke);
-                                if self.tool.paints() {
-                                    self.remember_color(self.color);
-                                }
-                            }
-                            Some(stroke) => {
+                        let state = *self.state();
+                        let with = Holding { tool: self.tool, state: &state, brush: &brush };
+                        if self.painter.is_painting() {
+                            let smoothing = Smoothing {
                                 // The stabilizer's string is measured on screen, so it feels the same at any zoom.
-                                let string = self.app_settings.stroke_smoothing * 60.0 / xf.scale;
-                                // Last frame's preview comes off before the stroke goes on...
-                                let canvas = self.document.active_canvas();
-                                if let Some(preview) = self.stroke_preview.take() {
-                                    preview.restore(canvas);
+                                string: self.app_settings.stroke_smoothing * 60.0 / xf.scale,
+                                pressure: self.app_settings.pressure_smoothing,
+                            };
+                            let recorder = &mut self.recorder;
+                            self.painter.extend(&mut self.document, &with, &path, smoothing, |point| {
+                                if let Some(r) = recorder {
+                                    r.point(point);
                                 }
-                                for point in path {
-                                    if let Some(point) = self.stabilizer.follow(point, string, self.app_settings.pressure_smoothing) {
-                                        stroke.line_to_point(canvas, &brush, point);
-                                        if let Some(r) = &mut self.recorder {
-                                            r.point(point);
-                                        }
-                                    }
-                                }
-                                // ...and a new one shows the paint reaching the cursor.
-                                self.stroke_preview = stroke.preview(canvas, &brush);
+                            });
+                        } else {
+                            self.with_recorder(|r, hand, doc| {
+                                r.begin_stroke(hand, doc, None);
+                                r.point(point);
+                            });
+                            self.painter.begin(&mut self.document, &with, point);
+                            if self.tool.paints() {
+                                self.remember_color(self.color);
                             }
                         }
-                        // Watercolor: show the stroke as it will settle.
-                        self.show_water_preview(p.x, p.y);
                     }
                     _ => {}
                 }
@@ -218,26 +201,27 @@ impl OxideApp {
             None => {
                 self.fill_down = false;
                 self.line_release();
-                if let Some(mut stroke) = self.stroke.take() {
-                    // Swap the preview for the real ending: the lift-off taper.
-                    let brush = self.stroke_brush();
-                    self.drop_water_preview();
-                    if let Some(preview) = self.stroke_preview.take() {
-                        preview.restore(self.document.active_canvas());
-                    }
+                if self.painter.is_painting() {
                     // The pen's last moves as it lifts (pressure easing off to 0)
                     // arrive in the same frame as the lift: paint them too, so the
                     // line thins out at the end instead of stopping at full width.
-                    if pen.is_pen && !pen_samples.is_empty() {
+                    let lift = if pen.is_pen && !pen_samples.is_empty() {
                         let last = StrokePoint { pressure: 0.0, ..StrokePoint::mouse(0.0, 0.0) };
-                        for point in self.pen_path(ui, &xf, &pen_samples, None, last) {
-                            stroke.line_to_point(self.document.active_canvas(), &brush, point);
-                            if let Some(r) = &mut self.recorder {
-                                r.point(point);
-                            }
+                        self.pen_path(ui, &xf, &pen_samples, None, last)
+                    } else {
+                        Vec::new()
+                    };
+                    let (brush, state) = (self.stroke_brush(), *self.state());
+                    let with = Holding { tool: self.tool, state: &state, brush: &brush };
+                    let recorder = &mut self.recorder;
+                    self.last_stroke_end = self.painter.end(&mut self.document, &with, &lift, |point| {
+                        if let Some(r) = recorder {
+                            r.point(point);
                         }
+                    });
+                    if let Some(r) = &mut self.recorder {
+                        r.end_stroke();
                     }
-                    self.finish_stroke(stroke, &brush);
                 } else if self.tool == Tool::Picker && response.drag_stopped() {
                     self.remember_color(self.color);
                     // Picked with the Pick button: back to the tool you had.
@@ -294,9 +278,9 @@ impl OxideApp {
             ui.ctx().set_cursor_icon(cursor);
         }
         // Stroke smoothing: show the string from the brush to the pen.
-        if self.stroke.is_some()
+        if self.painter.is_painting()
             && self.app_settings.stroke_smoothing > 0.0
-            && let (Some((bx, by)), Some(pen_pos)) = (self.stabilizer.brush(), response.hover_pos().or(response.interact_pointer_pos()))
+            && let (Some((bx, by)), Some(pen_pos)) = (self.painter.brush_position(), response.hover_pos().or(response.interact_pointer_pos()))
         {
             let brush_pos = xf.to_screen(Vec2::new(bx, by));
             painter.line_segment([brush_pos, pen_pos], LineStroke::new(1.0, Color32::from_white_alpha(140)));
@@ -312,35 +296,6 @@ impl OxideApp {
         }
     }
 
-    /// Pen up: the stroke's held-back dabs, watercolor settling, the dirty
-    /// tip, and one undo step (freehand strokes and straight lines alike).
-    pub(super) fn finish_stroke(&mut self, mut stroke: Stroke, brush: &Brush) {
-        stroke.finish(self.document.active_canvas(), brush);
-        // Watercolor: the stroke's water settles (one undo step with the stroke).
-        let debug_water = std::env::var_os("OXIDE_DEBUG_WATER").is_some();
-        if self.state().settles(self.tool) {
-            let settle = self.state().water_settle();
-            let started = std::time::Instant::now();
-            let report = self.document.settle_watercolor(settle);
-            if debug_water {
-                eprintln!("[water] settled in {:.1} ms: {report}", started.elapsed().as_secs_f32() * 1000.0);
-            }
-        } else if debug_water {
-            let mode = if self.tool.is_watercolor() { format!("{:?}", self.state().water_mode) } else { String::new() };
-            eprintln!("[water] not settled: tool {} {mode}, radius {:.0}", self.tool.label(), self.state().shape.radius);
-        }
-        // A dirty brush keeps the paint it picked up for the next stroke.
-        if self.tool.is_wet_medium() && self.dirty_brush {
-            self.carried_color = stroke.carried_color();
-        }
-        // Pen up: record the whole stroke as one undo step.
-        self.document.end_stroke();
-        if let Some(r) = &mut self.recorder {
-            r.end_stroke();
-        }
-        self.last_stroke_end = Some(stroke.end());
-    }
-
     /// The brush the current tool actually paints with.
     pub(super) fn stroke_brush(&self) -> Brush {
         self.current_brush()
@@ -348,8 +303,7 @@ impl OxideApp {
 
     /// Paint left on a dirty brush from the last stroke, if it should be used.
     pub(super) fn dirty_tip(&self) -> Option<oxide_engine::Color> {
-        // A MultiColored brush starts each stroke clean, with its colors side by side.
-        self.carried_color.filter(|_| self.tool.is_wet_medium() && self.dirty_brush && !self.multicolor_active())
+        self.painter.dirty_tip(&Holding { tool: self.tool, state: self.state(), brush: &self.current_brush() })
     }
 
     /// With a pen: every position the pointer passed this frame (and `end`,

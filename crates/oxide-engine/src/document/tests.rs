@@ -1779,3 +1779,33 @@ fn undo_after_watercolor_dried_leaves_no_paint_behind() {
     doc.redo();
     assert_eq!(doc.composite_rgba8(doc.bounds()), wet);
 }
+
+#[test]
+fn a_snapshot_keeps_the_painting_as_it_was() {
+    let mut doc = Document::new(256, 256, Color::WHITE);
+    let red = Brush { color: Color::rgb(0.8, 0.1, 0.1), radius: 10.0, ..Brush::default() };
+    let dab = |doc: &mut Document, x: f32| {
+        doc.begin_stroke();
+        let mut stroke = crate::Stroke::begin(doc.active_canvas(), &red, DabMode::Paint, x, 40.0);
+        stroke.finish(doc.active_canvas(), &red);
+        doc.end_stroke();
+    };
+    dab(&mut doc, 40.0);
+    doc.add_layer();
+    let before = doc.composite_rgba8(doc.bounds());
+    let snapshot = doc.snapshot();
+    dab(&mut doc, 200.0);
+    doc.delete_active_layer();
+    assert!(doc.composite_rgba8(doc.bounds()) != snapshot.composite_rgba8(doc.bounds()) || doc.layers().len() != snapshot.layers().len());
+    assert!(snapshot.composite_rgba8(snapshot.bounds()) == before);
+    assert_eq!(snapshot.layers().len(), 2);
+    assert!(snapshot.undo_description().is_none());
+
+    // It can be saved from another thread, and opens as it was.
+    let bytes = std::thread::spawn(move || {
+        let mut out = std::io::Cursor::new(Vec::new());
+        snapshot.save(&mut out).map(|()| out.into_inner())
+    });
+    let opened = Document::load(std::io::Cursor::new(bytes.join().unwrap().unwrap())).unwrap();
+    assert!(opened.composite_rgba8(opened.bounds()) == before);
+}

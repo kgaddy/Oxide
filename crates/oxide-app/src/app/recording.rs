@@ -67,7 +67,7 @@ impl OxideApp {
     /// Every frame: with the mouse up, catch the layer and paper changes made
     /// in the panels (so they're written before the next action).
     pub(super) fn recording_frame(&mut self, pointer_down: bool) {
-        if !pointer_down && self.stroke.is_none() {
+        if !pointer_down && !self.painter.is_painting() {
             // (An image being placed is on a layer that's written once it's applied.)
             let importing = self.importing_image();
             self.with_recorder(|r, _, doc| if importing { r.sync_paper(doc) } else { r.sync(doc) });

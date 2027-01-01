@@ -30,13 +30,13 @@ mod settings_window;
 mod straight_line;
 mod theming;
 mod transform;
-mod watercolor_preview;
 
 use std::path::PathBuf;
 
 use eframe::egui::ecolor::{hsv_from_rgb, rgb_from_hsv};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
-use oxide_engine::{Brush, Color, Document, Mixing, PaintMode, PaperKind, PaperSettings, Stroke};
+use oxide_commands::painter::Painter;
+use oxide_engine::{Brush, Color, Document, Mixing, PaintMode, PaperKind, PaperSettings};
 
 use crate::panel_layout::Side;
 use crate::pen::{PenInput, apply_curve};
@@ -108,21 +108,8 @@ pub struct OxideApp {
     /// `brush.color` so the hue doesn't jump around when saturation is 0.
     hsv: (f32, f32, f32),
     recent_colors: Vec<Color>,
-    /// The stroke being painted right now, if the button is down.
-    stroke: Option<Stroke>,
-    /// The stroke's end drawn ahead of time (held-back lift-off dabs and the
-    /// gap to the cursor), restored before the stroke goes on (see `Stroke::preview`).
-    stroke_preview: Option<oxide_engine::Preview>,
-    /// Watercolor: the stroke shown settled while it's painted (taken off before each new dab).
-    water_preview: Option<oxide_engine::WaterPreview>,
-    /// Watercolor: how many pixels a live preview can settle in about 8 ms.
-    water_budget: f32,
-    /// Watercolor drying over time: when the paper last dried a little.
-    last_drying: Option<std::time::Instant>,
-    /// Keep picked-up paint on the brush between strokes.
-    dirty_brush: bool,
-    /// The paint left on a dirty brush from the last stroke.
-    carried_color: Option<Color>,
+    /// The stroke being painted right now, and the paint left on a dirty brush.
+    painter: Painter,
     view: View,
     /// The flattened painting uploaded to the GPU (as tiles) so egui can draw it.
     texture: TiledTexture,
@@ -237,8 +224,6 @@ pub struct OxideApp {
     /// Tried to install the native menu bar already.
     #[cfg(target_os = "macos")]
     menu_installed: bool,
-    /// Stroke and pressure smoothing for the stroke being painted.
-    stabilizer: crate::smoothing::Stabilizer,
     /// The Transform tool (⌘T), while it's active.
     transform: Option<transform::TransformTool>,
     /// Crop (⌥⌘C), while it's active.
@@ -474,13 +459,7 @@ impl OxideApp {
             tool: Tool::OilsAcrylics,
             tool_states: starts.clone().map(|(state, _)| state),
             recent_colors: Vec::new(),
-            stroke: None,
-            stroke_preview: None,
-            water_preview: None,
-            water_budget: 300_000.0,
-            last_drying: None,
-            dirty_brush: true,
-            carried_color: None,
+            painter: Painter::default(),
             view: View { fit: true, zoom: 1.0, pan: egui::Vec2::ZERO, last_scale: 1.0, rotation: 0.0, flip: false },
             texture,
             presets: PresetLibrary::load(ctx),
@@ -528,7 +507,6 @@ impl OxideApp {
             crop: None,
             canvas_size_dialog: None,
             big_canvas: None,
-            stabilizer: Default::default(),
             show_shortcuts: false,
             help: Default::default(),
             brush_search: String::new(),
@@ -679,7 +657,7 @@ impl OxideApp {
     /// Set the brush color from anywhere (swatch, picker, ...) and keep the wheel in sync.
     fn set_color(&mut self, color: Color) {
         // Picking a new color means fresh paint: clean the brush.
-        self.carried_color = None;
+        self.painter.carried = None;
         self.color = Color { a: 1.0, ..color };
         self.hsv = hsv_from_rgb([color.r, color.g, color.b]);
     }
@@ -687,7 +665,7 @@ impl OxideApp {
     /// Set the brush color from the wheel's hue/saturation/value.
     fn set_hsv(&mut self, hsv: (f32, f32, f32)) {
         self.hsv = hsv;
-        self.carried_color = None;
+        self.painter.carried = None;
         let [r, g, b] = rgb_from_hsv(hsv);
         self.color = Color::rgb(r, g, b);
     }
@@ -703,8 +681,7 @@ impl OxideApp {
     fn upload_changes(&mut self) {
         // Cropped or the canvas resized (or that undone): what was in progress belonged to the old size.
         if !self.texture.fits(&self.document) {
-            self.stroke_preview = None;
-            self.water_preview = None;
+            self.painter.forget_previews();
             self.line_drag = None;
             self.last_stroke_end = None;
             self.select_drag = None;
@@ -719,7 +696,7 @@ impl OxideApp {
 
     fn run(&mut self, command: Command, ctx: &egui::Context) {
         // Don't undo or open files in the middle of a stroke.
-        if self.stroke.is_some() {
+        if self.painter.is_painting() {
             return;
         }
         // Typing in a text field: ⌘A/C/X/V are for the text, not the canvas.
@@ -1372,7 +1349,7 @@ impl OxideApp {
         if alt && over_canvas && !ctx.egui_wants_keyboard_input() {
             // (Not the Select tool: there ⌥ subtracts from the selection.)
             if !matches!(self.tool, Tool::Picker | Tool::Select)
-                && self.stroke.is_none()
+                && !self.painter.is_painting()
                 && self.transform.is_none()
                 && self.crop.is_none()
                 && self.pick_return.is_none()

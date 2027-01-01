@@ -4,7 +4,8 @@
 //! 15° steps.
 
 use eframe::egui::{self, Color32, Stroke as LineStroke, Vec2};
-use oxide_engine::{Brush, DabMode, Stroke, StrokePoint};
+use oxide_commands::painter::Holding;
+use oxide_engine::{Brush, StrokePoint};
 
 use super::OxideApp;
 use super::canvas_view::ViewXform;
@@ -41,7 +42,7 @@ pub(super) fn snap_angle(start: (f32, f32), end: (f32, f32), step: f32) -> (f32,
 impl OxideApp {
     /// Should this press start (or continue) a straight line instead of a freehand stroke?
     pub(super) fn wants_line(&self, ui: &egui::Ui) -> bool {
-        self.line_drag.is_some() || (self.stroke.is_none() && ui.input(|i| i.modifiers.shift))
+        self.line_drag.is_some() || (!self.painter.is_painting() && ui.input(|i| i.modifiers.shift))
     }
 
     /// The pointer is down during a Shift-drag: move the line's far end.
@@ -75,7 +76,6 @@ impl OxideApp {
     /// Paint one straight stroke from `from` to `to` (one undo step).
     fn paint_line(&mut self, from: StrokePoint, to: StrokePoint) {
         let erasing = self.state().erases(self.tool);
-        let mode = if erasing { DabMode::Erase } else { DabMode::Paint };
         // Tracing: the line takes its color from the reference photo where it starts.
         if self.tool.paints()
             && !erasing
@@ -84,23 +84,22 @@ impl OxideApp {
             self.set_color(c);
         }
         let brush = self.stroke_brush();
-        self.drop_water_preview();
         self.with_recorder(|r, hand, doc| {
             r.begin_stroke(hand, doc, None);
             r.point(from);
         });
-        self.document.begin_stroke();
-        let tip = self.dirty_tip();
-        let canvas = self.document.active_canvas();
-        let mut stroke = Stroke::begin_at(canvas, &brush, mode, from, tip);
-        stroke.line_to_point(canvas, &brush, to);
         if let Some(r) = &mut self.recorder {
             r.point(to);
         }
         if self.tool.paints() {
             self.remember_color(self.color);
         }
-        self.finish_stroke(stroke, &brush);
+        let state = *self.state();
+        let with = Holding { tool: self.tool, state: &state, brush: &brush };
+        self.last_stroke_end = Some(self.painter.line(&mut self.document, &with, from, to));
+        if let Some(r) = &mut self.recorder {
+            r.end_stroke();
+        }
     }
 
     /// While Shift-dragging: the line the brush will paint, at the brush's width.
