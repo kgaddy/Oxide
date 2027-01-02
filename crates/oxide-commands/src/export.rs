@@ -2,7 +2,7 @@
 //! WebP, and layered PSD.
 
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use oxide_engine::{Color, Document, PsdOptions};
@@ -111,9 +111,7 @@ pub fn export(document: &Document, path: &Path, options: &ExportOptions) -> Resu
             encoder.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(dpi.round().clamp(1.0, 65535.0) as u16));
             encoder.encode(&rgb8(&pixels), w, h, image::ExtendedColorType::Rgb8).map_err(|e| err(&e))
         }
-        ExportFormat::Bmp => {
-            image::save_buffer_with_format(path, &rgba8(&pixels), w, h, image::ExtendedColorType::Rgba8, image::ImageFormat::Bmp).map_err(|e| err(&e))
-        }
+        ExportFormat::Bmp => write_bmp(path, &pixels, w, h, dpi),
         ExportFormat::WebP => {
             image::save_buffer_with_format(path, &rgba8(&pixels), w, h, image::ExtendedColorType::Rgba8, image::ImageFormat::WebP).map_err(|e| err(&e))
         }
@@ -135,6 +133,51 @@ fn write_png(path: &Path, pixels: &[[f32; 4]], w: u32, h: u32, dpi: f32, sixteen
     let data = if sixteen { rgba16_be(pixels) } else { rgba8(pixels) };
     writer.write_image_data(&data).map_err(|e| e.to_string())?;
     writer.finish().map_err(|e| e.to_string())
+}
+
+/// BMP by hand: macOS can't open the ones the `image` crate writes (an sRGB
+/// version 4 header). It does open version 5, which also keeps transparency.
+fn write_bmp(path: &Path, pixels: &[[f32; 4]], w: u32, h: u32, dpi: f32) -> Result<(), String> {
+    const FILE_HEADER: u32 = 14;
+    const INFO_HEADER: u32 = 124;
+    const START: u32 = FILE_HEADER + INFO_HEADER;
+    let too_big = || "This painting is too big for a BMP file (4 GB at most).".to_string();
+    let size = w.checked_mul(h).and_then(|n| n.checked_mul(4)).ok_or_else(too_big)?;
+    let file_size = size.checked_add(START).ok_or_else(too_big)?;
+    let ppm = (dpi / 0.0254).round() as u32;
+
+    let mut header = b"BM".to_vec();
+    for v in [file_size, 0, START, INFO_HEADER, w, h] {
+        header.extend(v.to_le_bytes());
+    }
+    header.extend(1u16.to_le_bytes()); // color planes
+    header.extend(32u16.to_le_bytes()); // bits per pixel
+    // Compression (3: the masks below say where each color is), size of the
+    // pixels, pixels per meter across and down, and no color table.
+    for v in [3, size, ppm, ppm, 0, 0] {
+        header.extend(v.to_le_bytes());
+    }
+    // Masks for red, green, blue and alpha, then the color space: "sRGB".
+    for v in [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000, 0x7352_4742u32] {
+        header.extend(v.to_le_bytes());
+    }
+    header.extend([0; 48]); // end points and gamma, not used with sRGB
+    // Rendering intent (4: for pictures), no color profile, reserved.
+    for v in [4u32, 0, 0, 0] {
+        header.extend(v.to_le_bytes());
+    }
+    debug_assert_eq!(header.len(), START as usize);
+
+    let mut file = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+    let write = |file: &mut BufWriter<File>, bytes: &[u8]| file.write_all(bytes).map_err(|e| e.to_string());
+    write(&mut file, &header)?;
+    // Rows go from the bottom up, each pixel as blue, green, red, alpha.
+    for row in pixels.chunks_exact(w as usize).rev() {
+        let mut bytes = rgba8(row);
+        bytes.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+        write(&mut file, &bytes)?;
+    }
+    file.flush().map_err(|e| e.to_string())
 }
 
 /// TIFF via the `tiff` crate directly, for DPI and compression.
@@ -220,6 +263,41 @@ mod tests {
                 // Without paper, formats with alpha are transparent in the corner.
                 if !include_paper && format.supports_transparency() {
                     assert_eq!(img.get_pixel(0, 0)[3], 0, "{format:?} corner should be transparent");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// macOS opens every format, with the same colors and transparency.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_opens_every_format() {
+        let doc = sample();
+        let dir = std::env::temp_dir().join(format!("oxide-export-macos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for format in ExportFormat::ALL {
+            for include_paper in [true, false] {
+                let path = dir.join(format!("t-{include_paper}.{}", format.extension()));
+                let png = dir.join(format!("{}-{include_paper}.png", format.extension()));
+                export(&doc, &path, &ExportOptions { format, include_paper, ..ExportOptions::default() }).unwrap();
+                let sips = std::process::Command::new("sips").args(["-s", "format", "png"]).arg(&path).arg("--out").arg(&png).output().unwrap();
+                let opened = image::open(&png).unwrap_or_else(|e| panic!("{format:?}: {e}, {}", String::from_utf8_lossy(&sips.stderr))).to_rgba8();
+                let ours = doc.composite_rgba_f32(doc.bounds(), include_paper || !format.supports_transparency());
+                let ours = rgba8(&ours);
+                let tolerance = if format == ExportFormat::Jpeg { 40 } else { 3 };
+                for (a, b) in opened.pixels().zip(ours.as_chunks::<4>().0) {
+                    assert!(a[3].abs_diff(b[3]) <= 1, "{format:?} {include_paper}: {a:?} {b:?}");
+                    // (Colors of nearly clear pixels get rounded on the way, and
+                    // macOS darkens a PSD's color wherever it isn't solid.)
+                    let compared = if format == ExportFormat::Psd { 255 } else { 128 };
+                    let same = (0..3).all(|c| a[c].abs_diff(b[c]) <= tolerance);
+                    assert!(same || b[3] < compared, "{format:?} {include_paper}: {a:?} {b:?}");
+                }
+                if format == ExportFormat::Bmp {
+                    let info = std::process::Command::new("sips").args(["-g", "dpiWidth"]).arg(&path).output().unwrap();
+                    let info = String::from_utf8_lossy(&info.stdout).into_owned();
+                    assert!(info.contains("dpiWidth: 300.") || info.contains("dpiWidth: 299.9"), "{info}");
                 }
             }
         }
