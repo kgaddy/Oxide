@@ -280,7 +280,16 @@ impl Document {
             let layer = self.layers.remove(i);
             edits.push(Edit::RemoveLayer { index: i, layer: Box::new(layer) });
         }
-        let index = visible[0];
+        // It takes the lowest one's place, but never between the hidden layers
+        // of a group: then it goes under them, so the group stays together.
+        let mut index = visible[0];
+        let (below, above) = self.layers.split_at(index);
+        if let (Some(b), Some(a)) = (below.last(), above.first())
+            && b.group.is_some()
+            && b.group == a.group
+        {
+            index = below.iter().position(|l| l.group == b.group).unwrap_or(index);
+        }
         self.layers.insert(index, merged);
         edits.push(Edit::AddLayer { index });
         self.active = index;

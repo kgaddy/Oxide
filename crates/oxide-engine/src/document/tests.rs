@@ -358,6 +358,43 @@ fn duplicate_merge_and_clear_are_undoable() {
 }
 
 #[test]
+fn merge_visible_never_splits_a_group() {
+    // From the bottom up: three layers in a group, and one over them.
+    let mut doc = Document::new(20, 20, Color::WHITE);
+    for _ in 0..3 {
+        doc.add_layer();
+    }
+    doc.set_active(0);
+    let gid = doc.group_active_layer().unwrap();
+    assert!(doc.move_layer_to(1, 1, Some(gid)) && doc.move_layer_to(2, 2, Some(gid)));
+    doc.set_active(1);
+    paint_dot(&mut doc, 6.0, 10.0, Color::BLACK);
+    doc.set_active(3);
+    paint_dot(&mut doc, 14.0, 10.0, RED);
+    let groups = |doc: &Document| doc.layers().iter().map(|l| l.group).collect::<Vec<_>>();
+    let g = Some(gid);
+
+    // Hidden layers of the group under and over the visible one.
+    doc.toggle_visible(0);
+    doc.toggle_visible(2);
+    let looks = (doc.composite_pixel(6, 10), doc.composite_pixel(14, 10));
+    assert!(doc.merge_visible());
+    assert_eq!(groups(&doc), [None, g, g], "the group stays together, over the merged layer");
+    assert_eq!(doc.active_index(), 0);
+    assert_eq!((doc.composite_pixel(6, 10), doc.composite_pixel(14, 10)), looks);
+    doc.undo();
+    assert_eq!(groups(&doc), [g, g, g, None], "one undo step");
+    doc.redo();
+    assert_eq!(groups(&doc), [None, g, g]);
+    doc.undo();
+
+    // Hidden layers only under it: the merged layer keeps its place.
+    doc.toggle_visible(2);
+    assert!(doc.merge_visible());
+    assert_eq!(groups(&doc), [g, None]);
+}
+
+#[test]
 fn transform_previews_applies_and_undoes() {
     let mut doc = Document::new(40, 20, Color::WHITE);
     paint_dot(&mut doc, 10.0, 10.0, RED);
