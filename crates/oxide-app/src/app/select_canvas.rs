@@ -14,6 +14,15 @@ pub struct PaperPreset {
     pub settings: PaperSettings,
 }
 
+impl PaperPreset {
+    /// This surface in place of the current one. Only the texture changes:
+    /// the light, thick paint and texture visibility stay as you set them.
+    fn applied_to(&self, current: PaperSettings) -> PaperSettings {
+        let PaperSettings { kind, scale, depth, .. } = self.settings;
+        PaperSettings { kind, scale, depth, ..current }
+    }
+}
+
 fn paper_presets() -> Vec<PaperPreset> {
     let p = |name, kind, scale, depth| PaperPreset { name, settings: PaperSettings { kind, scale, depth, ..PaperSettings::default() } };
     vec![
@@ -189,14 +198,7 @@ impl OxideApp {
                         visuals.text_color(),
                     );
                     if response.clicked() {
-                        let light_angle = sc.settings.light_angle;
-                        // A new surface keeps your light direction and texture visibility.
-                        sc.settings = PaperSettings {
-                            light_angle,
-                            paper_visibility: sc.settings.paper_visibility,
-                            paint_visibility: sc.settings.paint_visibility,
-                            ..preset.settings
-                        };
+                        sc.settings = preset.applied_to(sc.settings);
                     }
                 }
             });
@@ -297,4 +299,29 @@ fn paper_thumbnail(settings: PaperSettings) -> egui::ColorImage {
         }
     }
     egui::ColorImage::from_rgba_unmultiplied([THUMB, THUMB], &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_surface_keeps_the_light() {
+        let mine = PaperSettings {
+            light_angle: 10.0,
+            paper_visibility: 0.1,
+            paint_visibility: 0.9,
+            impasto_depth: 0.8,
+            gloss: 0.7,
+            shadows: 0.2,
+            light_height: 65.0,
+            ..PaperSettings::default()
+        };
+        for preset in paper_presets() {
+            let now = preset.applied_to(mine);
+            let PaperSettings { kind, scale, depth, .. } = preset.settings;
+            assert_eq!((now.kind, now.scale, now.depth), (kind, scale, depth), "{}", preset.name);
+            assert_eq!(PaperSettings { kind: mine.kind, scale: mine.scale, depth: mine.depth, ..now }, mine, "{}", preset.name);
+        }
+    }
 }
